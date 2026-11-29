@@ -1,3 +1,7 @@
+# Unreleased
+
+- Click and scroll page elements in a narrow or short tiled browser window (#23). When Hyprland tiles Chromium narrower than its ~520 px minimum width (or shorter than its minimum height), the compositor keeps the page flush top-left at 1:1 scale and clips the overflowing edge; ibara now maps visible points inside the tile when the other axis agrees, refuses points in the clipped strip before sending input, and replaces the circular "use computer_act on the browser window" refusal with the mismatched sizes and concrete next steps (maximize/widen the window, or use pixel coordinates from a fresh `computer_observe` image).
+
 # 0.3.11
 
 - Keep typing through a web editor that takes the keyboard focus again as it redraws. An input method resends its keymap at each such focus, the desktop's input connection ends, and typing went on only 3 times in one text, so a long caption stopped after a few characters ("ibara typed the first 4 of the 195 characters, then stopped"). Typing now goes on for as long as each interruption lets keys through, counts every key that arrived, and stops only after 3 interruptions in a row that let none through. A stop in a page field says how to add only the rest.

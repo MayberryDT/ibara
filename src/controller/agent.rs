@@ -4157,30 +4157,82 @@ const BROWSER_BARS_MAX: f64 = 200.0;
 /// left and bottom edges, with its tab strip and toolbar above; a trusted
 /// click landed within 0 CSS pixels at scale 1 and 1.5 and zoom 100 % and
 /// 125 % (Tulip0 and Tulip1, 26 September; `.research/browser-route/`).
-/// Refuses when the window and the page disagree (a scaling mismatch),
-/// something sits beside the page, or the band above the page is taller than
-/// the browser's bars can make it (something sits below the page).
+/// When Hyprland tiles Chromium narrower than its minimum width (about 520 px)
+/// or shorter than its minimum height, the compositor keeps the surface flush
+/// top-left at 1:1 scale and clips the overflowing edge (measured on Omarchy /
+/// Hyprland at 466x249 vs 520x249 with 0 px click error). Single-axis clipping
+/// is allowed when the other axis still agrees within 2 px (proving 1:1 scale)
+/// and the mapped point lies inside the visible window `rect`. Refuses when
+/// both axes disagree (a scaling mismatch), the window is larger than the page,
+/// the point lies in the clipped strip, something sits beside the page, or the
+/// band above the page is taller than the browser's bars can make it.
 fn page_point(data: &Value, rect: &crate::controller::Rect) -> Result<(f64, f64)> {
     let n = |p: &str| data.pointer(p).and_then(Value::as_f64);
-    let refuse = |why: &str| {
-        IbaraError::new("CAPABILITY_UNAVAILABLE", format!("{why}; use computer_act on the browser window."), true).with("execution_not_started", true)
+    let refuse = |why: String, next: &str| {
+        IbaraError::new("CAPABILITY_UNAVAILABLE", why, true)
+            .with("execution_not_started", true)
+            .with("next", next)
     };
     let (Some(x), Some(y), Some(ow), Some(oh), Some(iw), Some(ih), Some(zoom)) =
         (n("/x"), n("/y"), n("/outer/0"), n("/outer/1"), n("/inner/0"), n("/inner/1"), n("/zoom"))
     else {
-        return Err(refuse("The page did not report where the element is"));
+        return Err(refuse(
+            "The page did not report where the element is.".into(),
+            "Observe the page again, or take a fresh computer_observe image and use computer_act with pixel coordinates {x, y, frame} (not a page element ref).",
+        ));
     };
-    if zoom <= 0.0 || (rect.width as f64 - ow).abs() > 2.0 || (rect.height as f64 - oh).abs() > 2.0 {
-        return Err(refuse("The browser window and the page disagree about its size"));
+    let (rw, rh) = (rect.width as f64, rect.height as f64);
+    let size_next = "Element refs cannot map clicks while the window and page sizes disagree. Maximize or widen the browser window (for example with computer_act focus on the window) and observe again, or take a fresh computer_observe image and use computer_act with pixel coordinates {x, y, frame} (not a page element ref).";
+    if ![x, y, ow, oh, iw, ih, zoom].into_iter().all(f64::is_finite)
+        || zoom <= 0.0
+        || ow <= 0.0
+        || oh <= 0.0
+        || rw <= 0.0
+        || rh <= 0.0
+    {
+        return Err(refuse(
+            format!("The browser window ({}x{}) and the page ({:.0}x{:.0}) disagree about its size.", rect.width, rect.height, ow, oh),
+            size_next,
+        ));
+    }
+    let width_matches = (rw - ow).abs() <= 2.0;
+    let height_matches = (rh - oh).abs() <= 2.0;
+    let narrow_clipped = height_matches && rw < ow;
+    let short_clipped = width_matches && rh < oh;
+    if !((width_matches && height_matches) || narrow_clipped || short_clipped) {
+        return Err(refuse(
+            format!("The browser window ({}x{}) and the page ({:.0}x{:.0}) disagree about its size.", rect.width, rect.height, ow, oh),
+            size_next,
+        ));
     }
     let top = oh - ih * zoom;
     if (ow - iw * zoom).abs() > 2.0 || top < 0.0 {
-        return Err(refuse("Something beside the page (a side panel or developer tools) moves it"));
+        return Err(refuse(
+            "Something beside the page (a side panel or developer tools) moves it.".into(),
+            "Close the side panel or developer tools and observe again, or take a fresh computer_observe image and use computer_act with pixel coordinates {x, y, frame} (not a page element ref).",
+        ));
     }
     if top > BROWSER_BARS_MAX {
-        return Err(refuse("Something below the page (developer tools docked at the bottom) moves it"));
+        return Err(refuse(
+            "Something below the page (developer tools docked at the bottom) moves it.".into(),
+            "Close the docked developer tools and observe again, or take a fresh computer_observe image and use computer_act with pixel coordinates {x, y, frame} (not a page element ref).",
+        ));
     }
-    Ok((rect.x as f64 + x * zoom, rect.y as f64 + top + y * zoom))
+    let local_x = x * zoom;
+    let local_y = top + y * zoom;
+    if local_x < 0.0 || local_x >= rw || local_y < 0.0 || local_y >= rh {
+        if narrow_clipped || short_clipped {
+            return Err(refuse(
+                format!("That element lies outside the visible {}x{} browser tile (page is {:.0}x{:.0}).", rect.width, rect.height, ow, oh),
+                "The browser window is tiled smaller than its page and clips that element. Maximize or widen the browser window (for example with computer_act focus on the window), observe again, then retry.",
+            ));
+        }
+        return Err(refuse(
+            format!("That element lies outside the visible {}x{} browser window.", rect.width, rect.height),
+            "Scroll the element into view and observe again, or take a fresh computer_observe image and use computer_act with pixel coordinates {x, y, frame} (not a page element ref).",
+        ));
+    }
+    Ok((rect.x as f64 + local_x, rect.y as f64 + local_y))
 }
 
 /// Removes a call from `in_flight` when it ends, however it ends.

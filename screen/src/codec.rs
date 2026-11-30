@@ -418,9 +418,8 @@ impl Encoder {
         let output_h = ((h as f64 * scale) as u32) & !1;
         let vendor =
             std::fs::read_to_string(format!("/sys/class/drm/{}/device/vendor", node.rsplit('/').next().unwrap_or(""))).unwrap_or_default();
-        // The current upstream VA backend lacks the packed slice headers required
-        // by radeonsi. Its real output has reserved NAL type 0, so use OpenH264.
-        let hardware_usable = !matches!(vendor.trim(), "0x1002" | "0x10de");
+        // NVIDIA uses NVENC rather than the Intel/AMD VA-API backend.
+        let hardware_usable = vendor.trim() != "0x10de";
         if std::env::var_os("IBARA_SCREEN_SOFTWARE").is_none() && hardware_usable && std::env::var("IBARA_SCREEN_ENCODER").as_deref() != Ok("nvenc") {
             match HardwareEncoder::new(output_w, output_h, fps, node) {
                 Ok(encoder) => {
@@ -474,5 +473,30 @@ impl Encoder {
             Backend::Nv(e) => e.encode(src, us, key),
             Backend::Software(e) => e.encode(src, key),
         }
+    }
+}
+
+#[cfg(test)]
+mod vaapi_hw_tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn vaapi_encodes_valid_h264_frames() {
+        let mut enc = Encoder::new(1920, 1080, 30, "/dev/dri/renderD128").expect("vaapi encoder");
+        assert_eq!(enc.name, "h264_vaapi");
+        let frame = enc.hw.allocate().expect("allocate dmabuf");
+        let mut all = Vec::new();
+        for i in 0..5u64 {
+            let packets = enc.encode(&frame, i * 33_333, i == 0).expect("encode frame");
+            for (is_key, out) in packets {
+                let nals: Vec<u8> = out.windows(5).filter(|w| w[0..4] == [0, 0, 0, 1]).map(|w| w[4] & 0x1f).collect();
+                eprintln!("frame {i} key={is_key}: bytes={} nals={nals:?}", out.len());
+                assert!(!nals.is_empty(), "frame {i} produced no NAL units");
+                assert!(!nals.contains(&0), "frame {i} has reserved NAL type 0: {nals:?}");
+                all.extend_from_slice(&out);
+            }
+        }
+        std::fs::write("/tmp/ibara_vaapi_verify.h264", &all).unwrap();
     }
 }

@@ -251,6 +251,14 @@ impl Buffer {
                     std::mem::size_of_val(wrapper.inner_mut()),
                 ),
             },
+            BufferType::EncPackedHeaderParameter(ref mut param) => (
+                param.inner_mut() as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of_val(param.inner_mut()),
+            ),
+            BufferType::EncPackedHeaderData(ref mut data) => (
+                data.as_mut_ptr() as *mut std::ffi::c_void,
+                data.len(),
+            ),
         };
 
         // Safe because `self` represents a valid `VAContext`. `ptr` and `size` are also ensured to
@@ -319,6 +327,28 @@ pub enum BufferType {
     EncCodedBuffer(usize),
     /// Abstraction over `VAEncMiscParameterBuffer`.
     EncMiscParameter(EncMiscParameter),
+    /// Abstraction over `VAEncPackedHeaderParameterBuffer`.
+    EncPackedHeaderParameter(EncPackedHeaderParameter),
+    /// Abstraction over `VAEncPackedHeaderDataBuffer`.
+    EncPackedHeaderData(Vec<u8>),
+}
+
+/// Wrapper over `VAEncPackedHeaderParameterBuffer`.
+pub struct EncPackedHeaderParameter(Box<bindings::VAEncPackedHeaderParameterBuffer>);
+
+impl EncPackedHeaderParameter {
+    pub fn new(header_type: u32, bit_length: u32, has_emulation_bytes: bool) -> Self {
+        Self(Box::new(bindings::VAEncPackedHeaderParameterBuffer {
+            type_: header_type,
+            bit_length,
+            has_emulation_bytes: u8::from(has_emulation_bytes),
+            va_reserved: Default::default(),
+        }))
+    }
+
+    pub(crate) fn inner_mut(&mut self) -> &mut bindings::VAEncPackedHeaderParameterBuffer {
+        self.0.as_mut()
+    }
 }
 
 impl BufferType {
@@ -350,6 +380,12 @@ impl BufferType {
             BufferType::EncCodedBuffer(_) => bindings::VABufferType::VAEncCodedBufferType,
 
             BufferType::EncMiscParameter(_) => bindings::VABufferType::VAEncMiscParameterBufferType,
+            BufferType::EncPackedHeaderParameter(_) => {
+                bindings::VABufferType::VAEncPackedHeaderParameterBufferType
+            }
+            BufferType::EncPackedHeaderData(_) => {
+                bindings::VABufferType::VAEncPackedHeaderDataBufferType
+            }
         }
     }
 }

@@ -162,6 +162,7 @@ where
     context: Rc<Context>,
 
     _va_profile: VAProfile::Type,
+    packed_slice_header: bool,
     scratch_pool: VaSurfacePool<()>,
     _phantom: PhantomData<(M, H)>,
 }
@@ -186,20 +187,33 @@ where
 
         let rt_format = format_map.rt_format;
 
-        let va_config = display.create_config(
-            vec![
-                libva::VAConfigAttrib {
-                    type_: libva::VAConfigAttribType::VAConfigAttribRTFormat,
-                    value: rt_format,
-                },
-                libva::VAConfigAttrib {
-                    type_: libva::VAConfigAttribType::VAConfigAttribRateControl,
-                    value: bitrate_control,
-                },
-            ],
-            va_profile,
-            if low_power { VAEntrypointEncSliceLP } else { VAEntrypointEncSlice },
-        )?;
+        let entrypoint = if low_power { VAEntrypointEncSliceLP } else { VAEntrypointEncSlice };
+        let mut packed_attr = [libva::VAConfigAttrib {
+            type_: libva::VAConfigAttribType::VAConfigAttribEncPackedHeaders,
+            value: 0,
+        }];
+        let packed_slice_header = display
+            .get_config_attributes(va_profile, entrypoint, &mut packed_attr)
+            .is_ok()
+            && packed_attr[0].value != libva::VA_ATTRIB_NOT_SUPPORTED
+            && (packed_attr[0].value & libva::VA_ENC_PACKED_HEADER_SLICE) != 0;
+        let mut attribs = vec![
+            libva::VAConfigAttrib {
+                type_: libva::VAConfigAttribType::VAConfigAttribRTFormat,
+                value: rt_format,
+            },
+            libva::VAConfigAttrib {
+                type_: libva::VAConfigAttribType::VAConfigAttribRateControl,
+                value: bitrate_control,
+            },
+        ];
+        if packed_slice_header {
+            attribs.push(libva::VAConfigAttrib {
+                type_: libva::VAConfigAttribType::VAConfigAttribEncPackedHeaders,
+                value: libva::VA_ENC_PACKED_HEADER_SLICE,
+            });
+        }
+        let va_config = display.create_config(attribs, va_profile, entrypoint)?;
 
         let context = display.create_context::<M>(
             &va_config,
@@ -223,9 +237,14 @@ where
             va_config,
             context,
             scratch_pool,
+            packed_slice_header,
             _va_profile: va_profile,
             _phantom: Default::default(),
         })
+    }
+
+    pub(crate) fn packed_slice_header(&self) -> bool {
+        self.packed_slice_header
     }
 
     pub(crate) fn context(&self) -> &Rc<Context> {

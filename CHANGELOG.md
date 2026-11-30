@@ -1,3 +1,11 @@
+# 0.3.13
+
+- Native AMD VA-API hardware streaming in `ibara-screen`: added VA-API packed H.264 slice header emission so AMD Radeon GPUs stream directly with `h264_vaapi` instead of falling back to Sunshine.
+- Hardened `ibara-view` and viewer diagnostics: fixed OpenSSL 4 builds, removed the fragile `libplacebo` dependency from `ibara-view`, and surfaced immediate viewer launch errors in the console instead of silently revoking the stream.
+- Fixed Hand Back pill and `ActionButton` tooltips in the Omarchy plugin so tooltips obey the hover delay and never block clicks.
+- Improved agent typing and browser targeting: `browser_act type` recovers transparently from mid-string `KEY_IN_FLIGHT` interruptions via page readback, auto-reconciles superseded partial-typing unknowns on verified field replacement, names icon-only buttons from descendant labels, identifies covering overlays in `BLOCKED_BY_DIALOG`, and unclips nested scroll containers after scrolling into view.
+- Extended post-`SIGKILL` job cleanup polling to 2 seconds so slow-exiting child processes do not prematurely leave a computer in `control_unsettled`.
+
 # 0.3.12
 
 - Click and scroll page elements in a narrow or short tiled browser window (#23). When Hyprland tiles Chromium narrower than its ~520 px minimum width (or shorter than its minimum height), the compositor keeps the page flush top-left at 1:1 scale and clips the overflowing edge; ibara now maps visible points inside the tile when the other axis agrees, refuses points in the clipped strip before sending input, and replaces the circular "use computer_act on the browser window" refusal with the mismatched sizes and concrete next steps (maximize/widen the window, or use pixel coordinates from a fresh `computer_observe` image).

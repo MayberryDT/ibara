@@ -137,7 +137,16 @@ export async function documentOperation(message) {
             return normalize(el.getAttribute('title'));
         if ((ariaRole && !contentNames.includes(ariaRole)) || ['DIALOG', 'NAV', 'MAIN', 'ASIDE'].includes(el.tagName))
             return normalize(el.getAttribute('title'));
-        return content(el) || normalize(el.getAttribute('title'));
+        const text = content(el) || normalize(el.getAttribute('title'));
+        if (text) return text;
+        const img = el.querySelector('img[alt]');
+        if (img && normalize(img.getAttribute('alt'))) return normalize(img.getAttribute('alt'));
+        const labeled = el.querySelector('[aria-label]');
+        if (labeled && normalize(labeled.getAttribute('aria-label'))) return normalize(labeled.getAttribute('aria-label'));
+        const svgTitle = el.querySelector('svg > title');
+        if (svgTitle && normalize(svgTitle.textContent)) return normalize(svgTitle.textContent);
+        const titled = el.querySelector('[title]');
+        return titled ? normalize(titled.getAttribute('title')) : '';
     };
     const role = (el) => {
         const explicit = normalize(el.getAttribute('role')).split(' ')[0];
@@ -353,6 +362,16 @@ export async function documentOperation(message) {
     const n=normalize(el.getAttribute('aria-label')||el.innerText||el.getAttribute('alt')||el.getAttribute('title')).slice(0,60);
     return n?`${r} "${n}"`:r;
   };
+  const coverOf=hit=>{
+    const overlay=hit?.closest?.('dialog,[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[aria-modal="true"],header,nav,footer');
+    if(overlay){
+      const r=normalize(overlay.getAttribute('role'))||overlay.tagName.toLowerCase();
+      const heading=overlay.querySelector('h1,h2,h3,[role="heading"]');
+      const n=normalize(overlay.getAttribute('aria-label')||heading?.textContent||overlay.innerText).slice(0,60);
+      return n?`${r} "${n}"`:r;
+    }
+    return reached(hit);
+  };
   const pack=(el,node)=>{
     const ancestor=[...node.ancestors.map(a=>`${a.role}:${a.text||a.name}`),...(node.context?[`card:${node.context}`]:[])].join(' > ');
     return {role:node.role,name:node.name.slice(0,1000),ancestor:ancestor.slice(0,500),contextGuard:node.contextGuard,
@@ -527,10 +546,10 @@ export async function documentOperation(message) {
     if(message.op==='locate'&&lock&&lock!==el&&!el.contains(lock))return {locked:reached(lock)};
     let scrolled=!inView(el);
     if(scrolled)el.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
-    // Inside the window but outside the part of its own scrolling list that
-    // shows (an hour further down an open time picker): a press at its place
-    // would reach whatever is there instead.
-    else if(!reachable(el))scrolled=await unclip(el);
+    // Inside the window (or even after page scroll) but clipped by a nested
+    // scrolling list (an hour further down an open time picker): bring it into
+    // view inside each scrollable ancestor too.
+    if(!reachable(el))scrolled=(await unclip(el))||scrolled;
     if(message.op==='reveal') {
       // Where a wheel reaches it, so what holds it scrolls (a list inside the
       // page); no place when something covers it.
@@ -578,7 +597,8 @@ export async function documentOperation(message) {
       // What is on top at the element's centre (within the window): the
       // agent's next move depends on whether it is a dialog, a banner or a panel.
       const [x,y]=centre(el),top=hitAt(Math.min(Math.max(x,0),innerWidth-1),Math.min(Math.max(y,0),innerHeight-1));
-      return {covered:true,...(top&&!reaches(el,top)?{cover:reached(top)}:{})};
+      const cover=top&&!reaches(el,top)?coverOf(top):(!inView(el)?'the edge of the viewport':'');
+      return {covered:true,...(cover?{cover}:{})};
     }
     const bound=state.captures.get(args.capture)?.targets.get(args.token);
     state.watch={el,id:message.watch,result:null,meaning:bound?meaningOf(bound.packed):null};

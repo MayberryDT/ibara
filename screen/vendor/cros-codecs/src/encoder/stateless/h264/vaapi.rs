@@ -405,6 +405,21 @@ where
 
         picture.add_buffer(self.context().create_buffer(seq_param)?);
         picture.add_buffer(self.context().create_buffer(pic_param)?);
+        if self.packed_slice_header() {
+            let is_idr = request.is_idr;
+            let is_ref = request.dpb_meta.is_reference != IsReference::No;
+            let (packed_data, bit_len) =
+                pack_h264_slice_header(&request.sps, &request.pps, &request.header, is_idr, is_ref);
+            let packed_param = BufferType::EncPackedHeaderParameter(
+                libva::EncPackedHeaderParameter::new(
+                    libva::VAEncPackedHeaderType::VAEncPackedHeaderSlice,
+                    bit_len,
+                    false,
+                ),
+            );
+            picture.add_buffer(self.context().create_buffer(packed_param)?);
+            picture.add_buffer(self.context().create_buffer(BufferType::EncPackedHeaderData(packed_data))?);
+        }
         picture.add_buffer(self.context().create_buffer(slice_param)?);
         picture.add_buffer(self.context().create_buffer(rc_param)?);
         picture.add_buffer(self.context().create_buffer(framerate_param)?);
@@ -421,11 +436,12 @@ where
         let picture = picture.render().context("picture render")?;
         let picture = picture.end().context("picture end")?;
 
-        // HACK: Make sure that slice nalu start code is at least 4 bytes.
-        // TODO: Use packed headers to supply slice header with nalu start code of size 4 and get
-        // rid of this hack.
         let mut coded_output = request.coded_output;
-        coded_output.push(0);
+        if !self.packed_slice_header() {
+            // HACK: Make sure that slice nalu start code is at least 4 bytes on
+            // drivers that generate the slice header themselves with a 3-byte start code.
+            coded_output.push(0);
+        }
 
         // libva will handle the synchronization of reconstructed surface with implicit fences.
         // Therefore return the reconstructed frame immediately.
@@ -699,4 +715,136 @@ pub(super) mod tests {
             out.flush().unwrap();
         }
     }
+}
+
+struct SliceBitBuf {
+    bytes: Vec<u8>,
+    bit_len: u32,
+}
+
+impl SliceBitBuf {
+    fn new(nal_ref_idc: u8, nal_unit_type: u8) -> Self {
+        Self {
+            bytes: vec![0x00, 0x00, 0x00, 0x01, ((nal_ref_idc & 0x03) << 5) | (nal_unit_type & 0x1f)],
+            bit_len: 40,
+        }
+    }
+
+    fn write_bits(&mut self, value: u32, count: u32) {
+        for i in (0..count).rev() {
+            let bit = ((value >> i) & 1) as u8;
+            let bit_pos = (self.bit_len % 8) as u8;
+            if bit_pos == 0 {
+                self.bytes.push(bit << 7);
+            } else {
+                *self.bytes.last_mut().unwrap() |= bit << (7 - bit_pos);
+            }
+            self.bit_len += 1;
+        }
+    }
+
+    fn write_ue(&mut self, value: u32) {
+        let code_num = value + 1;
+        let bits = 32 - code_num.leading_zeros();
+        let leading_zeros = bits - 1;
+        if leading_zeros > 0 {
+            self.write_bits(0, leading_zeros);
+        }
+        self.write_bits(code_num, bits);
+    }
+
+    fn write_se(&mut self, value: i32) {
+        let mapped = if value <= 0 {
+            (-2i64 * (value as i64)) as u32
+        } else {
+            (2i64 * (value as i64) - 1) as u32
+        };
+        self.write_ue(mapped);
+    }
+}
+
+/// Synthesize a packed H.264 slice header (4-byte start code + NAL header +
+/// ITU-T H.264 7.3.3 slice_header()) for VAEncPackedHeaderSlice.
+fn pack_h264_slice_header(
+    sps: &Sps,
+    pps: &Pps,
+    header: &SliceHeader,
+    is_idr: bool,
+    is_ref: bool,
+) -> (Vec<u8>, u32) {
+    let nal_ref_idc = if is_ref { 3 } else { 0 };
+    let nal_unit_type = if is_idr { 5 } else { 1 };
+    let mut b = SliceBitBuf::new(nal_ref_idc, nal_unit_type);
+
+    b.write_ue(header.first_mb_in_slice);
+    b.write_ue(header.slice_type as u32);
+    b.write_ue(header.pic_parameter_set_id as u32);
+
+    let frame_num_bits = (sps.log2_max_frame_num_minus4 as u32) + 4;
+    b.write_bits(header.frame_num as u32, frame_num_bits);
+
+    if !sps.frame_mbs_only_flag {
+        b.write_bits(u32::from(header.field_pic_flag), 1);
+        if header.field_pic_flag {
+            b.write_bits(u32::from(header.bottom_field_flag), 1);
+        }
+    }
+
+    if is_idr {
+        b.write_ue(header.idr_pic_id as u32);
+    }
+
+    if sps.pic_order_cnt_type == 0 {
+        let poc_bits = (sps.log2_max_pic_order_cnt_lsb_minus4 as u32) + 4;
+        b.write_bits(header.pic_order_cnt_lsb as u32, poc_bits);
+    }
+
+    use crate::codec::h264::parser::SliceType;
+    let is_p = matches!(header.slice_type, SliceType::P);
+    let is_b = matches!(header.slice_type, SliceType::B);
+    if is_b {
+        b.write_bits(u32::from(header.direct_spatial_mv_pred_flag), 1);
+    }
+
+    if is_p || is_b {
+        b.write_bits(u32::from(header.num_ref_idx_active_override_flag), 1);
+        if header.num_ref_idx_active_override_flag {
+            b.write_ue(header.num_ref_idx_l0_active_minus1 as u32);
+            if is_b {
+                b.write_ue(header.num_ref_idx_l1_active_minus1 as u32);
+            }
+        }
+    }
+
+    // ref_pic_list_modification(): no reordering
+    if is_p || is_b {
+        b.write_bits(0, 1); // ref_pic_list_modification_flag_l0 = 0
+    }
+    if is_b {
+        b.write_bits(0, 1); // ref_pic_list_modification_flag_l1 = 0
+    }
+
+    // dec_ref_pic_marking()
+    if is_idr {
+        b.write_bits(0, 1); // no_output_of_prior_pics_flag
+        b.write_bits(0, 1); // long_term_reference_flag
+    } else if nal_ref_idc != 0 {
+        b.write_bits(0, 1); // adaptive_ref_pic_marking_mode_flag = 0
+    }
+
+    if pps.entropy_coding_mode_flag && !matches!(header.slice_type, SliceType::I) {
+        b.write_ue(header.cabac_init_idc as u32);
+    }
+
+    b.write_se(header.slice_qp_delta as i32);
+
+    if pps.deblocking_filter_control_present_flag {
+        b.write_ue(header.disable_deblocking_filter_idc as u32);
+        if header.disable_deblocking_filter_idc != 1 {
+            b.write_se(header.slice_alpha_c0_offset_div2 as i32);
+            b.write_se(header.slice_beta_offset_div2 as i32);
+        }
+    }
+
+    (b.bytes, b.bit_len)
 }

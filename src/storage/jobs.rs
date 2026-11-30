@@ -640,7 +640,25 @@ impl StorageService {
                 self.mark_unknown(h, false);
                 return false;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(2000);
+            let mut re_signaled = false;
+            while tokio::time::Instant::now() < kill_deadline {
+                match Self::group_verdict(h) {
+                    Dead => break,
+                    Foreign | Uncertain => {
+                        self.mark_unknown(h, false);
+                        return false;
+                    }
+                    Ours => {
+                        // Re-signal once mid-wait in case the group leader exited while a child survived.
+                        if !re_signaled && tokio::time::Instant::now() + Duration::from_millis(1000) >= kill_deadline {
+                            re_signaled = true;
+                            let _ = Self::signal_owned(h, libc::SIGKILL);
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
         }
         if Self::group_verdict(h) != Dead {
             self.mark_unknown(h, false);

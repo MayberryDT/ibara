@@ -534,3 +534,7 @@ mod tests {
         }
     }
 }
+
+pub use bindings::VA_ENC_PACKED_HEADER_SLICE;
+pub use bindings::VA_ATTRIB_NOT_SUPPORTED;
+pub use bindings::VAEncPackedHeaderType;

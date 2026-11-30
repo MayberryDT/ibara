@@ -2291,7 +2291,7 @@ impl Controller {
     /// first input, so a refusal there is `execution_not_started`; after the
     /// first input nothing is, except typing refused because the clicked
     /// field did not take the keyboard focus (nothing typed; `clicked`).
-    async fn browser_step(&self, step: &BrowserStep, cancel: &Cancel) -> Result<Done> {
+    async fn browser_step(&self, task_ref: &str, step: &BrowserStep, cancel: &Cancel) -> Result<Done> {
         // A browser that has just started connects its extension within a
         // few seconds of opening its first window.
         let connecting = Instant::now();
@@ -2317,11 +2317,14 @@ impl Controller {
             BrowserOp::Type(text) => match &step.target {
                 Some(target) => {
                     self.browser_click(step, target.clone(), false, cancel).await?;
-                    self.browser_type(step, target, text, cancel).await
+                    let done = self.browser_type(step, target, text, cancel).await?;
+                    self.supersede_partial_typing_unknowns(task_ref);
+                    Ok(done)
                 }
-                None if text.is_ascii() || self.desktop.native_unicode_typing() => act(Effect::Type { surface: surface(), text: text.clone(), cursor: TypingCursor::Stays })
-                    .await
-                    .map_err(|e| typing_stopped(e, 0, text.chars().count(), TypedInto::Window)),
+                None if text.is_ascii() || self.desktop.native_unicode_typing() => {
+                    let tab = self.focused_tab().await;
+                    self.type_ascii_into_caret(step, tab.as_ref(), text, 0, text.chars().count(), cancel).await
+                }
                 None => self.browser_insert(step, text, cancel).await,
             },
             BrowserOp::Select(value) => {
@@ -2642,7 +2645,7 @@ impl Controller {
             }
             let count = piece.chars().count();
             if ascii {
-                act(Effect::Type { surface: step.window.clone(), text: piece.to_string(), cursor: TypingCursor::Stays }).await.map_err(stopped(typed))?;
+                self.type_ascii_into_caret(step, Some(tab), piece, typed, total, cancel).await?;
                 typed += count;
                 continue;
             }
@@ -2717,9 +2720,10 @@ impl Controller {
             if cancel.is_cancelled() {
                 return Err(stopped(before)(IbaraError::new("TIMEOUT", "Typing cancelled between pieces.", false).with("no_input_held", true)));
             }
+            let prefix_before = shown.clone();
             shown.push_str(piece);
             if ascii {
-                act(Effect::Type { surface: step.window.clone(), text: piece.to_string(), cursor: TypingCursor::Stays }).await.map_err(stopped(before))?;
+                self.type_ascii_into_field(step, target, &prefix_before, piece, before, total, cancel).await?;
                 // After a paste the last typed piece is checked too.
                 if i + 1 == runs.len() && runs.len() > 1 {
                     self.field_shows(target, &shown).await?;
@@ -2735,6 +2739,140 @@ impl Controller {
             self.field_shows(target, &shown).await?;
         }
         Ok(Done::default())
+    }
+
+    fn is_key_in_flight(e: &IbaraError) -> bool {
+        e.details.get("reason").and_then(Value::as_str) == Some("transport_or_protocol_error")
+            && e.details.get("unsure_chars").and_then(Value::as_u64) == Some(1)
+    }
+
+    async fn field_matches_now(&self, target: &Value, expected: &str) -> Option<bool> {
+        let mut ask = target.clone();
+        ask["expected"] = json!(expected);
+        let field = self.desktop.browser_call("field", ask, false).await.ok()?;
+        if field.get("focused").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        field.get("matches").and_then(Value::as_bool)
+    }
+
+    /// Type an ASCII run into a targeted field, recovering from Cua KEY_IN_FLIGHT
+    /// drops by asking the page reader whether the one in-flight character arrived.
+    async fn type_ascii_into_field(
+        &self,
+        step: &BrowserStep,
+        target: &Value,
+        prefix_before: &str,
+        piece: &str,
+        before: usize,
+        total: usize,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let mut offset = 0usize;
+        let mut recoveries = 0usize;
+        while offset < piece.len() {
+            let rest = &piece[offset..];
+            match self.send_input(&Effect::Type { surface: step.window.clone(), text: rest.to_string(), cursor: TypingCursor::Stays }, cancel).await {
+                Ok(_) => return Ok(()),
+                Err(e) if Self::is_key_in_flight(&e) && recoveries < 5 => {
+                    let arrived = e.details.get("typed_chars").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let base = (offset + arrived).min(piece.len());
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if base < piece.len() {
+                        let with_one = format!("{prefix_before}{}", &piece[..base + 1]);
+                        if self.field_matches_now(target, &with_one).await == Some(true) {
+                            offset = base + 1;
+                            recoveries += 1;
+                            continue;
+                        }
+                    }
+                    let without_one = format!("{prefix_before}{}", &piece[..base]);
+                    if self.field_matches_now(target, &without_one).await == Some(true) {
+                        offset = base;
+                        recoveries += 1;
+                        continue;
+                    }
+                    return Err(typing_stopped(e, before + offset, total, TypedInto::Field));
+                }
+                Err(e) => return Err(typing_stopped(e, before + offset, total, TypedInto::Field)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Type an ASCII run at the caret, recovering from Cua KEY_IN_FLIGHT drops
+    /// when the page reader can verify whether the one in-flight character arrived.
+    async fn type_ascii_into_caret(
+        &self,
+        step: &BrowserStep,
+        tab: Option<&Tab>,
+        piece: &str,
+        before: usize,
+        total: usize,
+        cancel: &Cancel,
+    ) -> Result<Done> {
+        let mut offset = 0usize;
+        let mut recoveries = 0usize;
+        while offset < piece.len() {
+            let rest = &piece[offset..];
+            match self.send_input(&Effect::Type { surface: step.window.clone(), text: rest.to_string(), cursor: TypingCursor::Stays }, cancel).await {
+                Ok(done) => return Ok(done),
+                Err(e) if Self::is_key_in_flight(&e) && recoveries < 5 && tab.is_some() => {
+                    let tab = tab.unwrap();
+                    let arrived = e.details.get("typed_chars").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let base = (offset + arrived).min(piece.len());
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if base < piece.len() {
+                        let suffix = &piece[..base + 1];
+                        if matches!(self.caret(tab, Some(suffix)).await, Caret::Field { ends: true, .. }) {
+                            offset = base + 1;
+                            recoveries += 1;
+                            continue;
+                        }
+                    }
+                    if base > 0 {
+                        let suffix = &piece[..base];
+                        if matches!(self.caret(tab, Some(suffix)).await, Caret::Field { ends: true, .. }) {
+                            offset = base;
+                            recoveries += 1;
+                            continue;
+                        }
+                    } else if matches!(self.caret(tab, None).await, Caret::Field { .. }) {
+                        offset = 0;
+                        recoveries += 1;
+                        continue;
+                    }
+                    return Err(typing_stopped(e, before + offset, total, TypedInto::Window));
+                }
+                Err(e) => return Err(typing_stopped(e, before + offset, total, TypedInto::Window)),
+            }
+        }
+        Ok(Done::default())
+    }
+
+    /// When a targeted browser_act type (full field replacement) succeeds, any
+    /// earlier partial-typing OUTCOME_UNKNOWN browser_act op on this task is
+    /// superseded so computer_finish does not stay stuck on complete=false.
+    fn supersede_partial_typing_unknowns(&self, task_ref: &str) {
+        let Ok(ops) = self.journal.unresolved_operations(task_ref) else { return };
+        for op in ops {
+            if op.tool != "browser_act" { continue; }
+            if op.receipt.get("execution").and_then(Value::as_str) != Some("unknown") { continue; }
+            let is_partial_type = op.receipt
+                .pointer("/error/details/typed_chars")
+                .or_else(|| op.receipt.pointer("/call/error/details/typed_chars"))
+                .is_some();
+            if !is_partial_type || !self.operation_needs_resolution(&op, Some(task_ref)) { continue; }
+            let _ = self.journal.append_audit(&format!("operation:{}", op.operation_ref), json!({
+                "operation_ref": op.operation_ref,
+                "request_id": op.request_id,
+                "resolution": "superseded",
+                "actor": "controller",
+                "at": self.now_iso(),
+                "note": "Superseded by a subsequent verified field replacement.",
+                "authorizes_replay": false,
+            }));
+        }
     }
 
     /// Wait until the page reader says the field, which still has the
@@ -2783,7 +2921,7 @@ impl Controller {
             Planned::Browser(step) => {
                 let (cancel, _) = self.abort_handles();
                 self.mark_effect(Some(ctx.task_ref));
-                let done = self.browser_step(step, &cancel).await;
+                let done = self.browser_step(ctx.task_ref, step, &cancel).await;
                 self.mark_effect(None);
                 done
             }

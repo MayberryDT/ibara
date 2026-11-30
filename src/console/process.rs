@@ -145,16 +145,71 @@ pub fn launch<S: AsRef<OsStr>>(argv: &[S]) -> Result<u32, Fault> {
 /// `launch`, with `input` on the program's stdin, which is closed after it
 /// (the viewer reads its ticket that way, never from its arguments).
 pub async fn launch_with_input<S: AsRef<OsStr>>(argv: &[S], input: &[u8]) -> Result<u32, Fault> {
-    let (pid, stdin) = spawn_detached(argv, true)?;
-    if let Some(mut stdin) = stdin {
+    let (program, rest) = argv.split_first().ok_or_else(|| Fault::plain("Nothing to launch."))?;
+    let mut command = match which("systemd-run") {
+        Some(systemd_run) => {
+            let mut command = tokio::process::Command::new(systemd_run);
+            command.args(["--user", "--scope", "--quiet", "--collect", "--"]).arg(program);
+            command
+        }
+        None => tokio::process::Command::new(program),
+    };
+    command.args(rest).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).process_group(0);
+    let mut child = command.spawn().map_err(|e| Fault::Plain(format!("spawn {} {e}", program.as_ref().to_string_lossy())))?;
+    let pid = child.id().unwrap_or(0);
+    let stderr = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr {
+            use tokio::io::AsyncReadExt;
+            let _ = (&mut err).take(4096).read_to_end(&mut buf).await;
+            // Drain any remaining bytes so a long-lived child never blocks on a full stderr pipe.
+            let mut sink = [0u8; 1024];
+            while let Ok(n) = err.read(&mut sink).await {
+                if n == 0 { break; }
+            }
+        }
+        String::from_utf8_lossy(&buf).trim().to_string()
+    });
+    let write_ok = if let Some(mut stdin) = child.stdin.take() {
         let written = tokio::time::timeout(Duration::from_secs(5), async {
             stdin.write_all(input).await?;
             stdin.shutdown().await
         })
         .await;
-        if !matches!(written, Ok(Ok(()))) {
-            return Err(Fault::plain("The program did not take its input."));
+        matches!(written, Ok(Ok(())))
+    } else {
+        true
+    };
+    let early_exit = tokio::select! {
+        status = child.wait() => Some(status),
+        _ = tokio::time::sleep(Duration::from_millis(150)) => None,
+    };
+    if let Some(status) = early_exit {
+        let detail = tokio::time::timeout(Duration::from_millis(200), stderr_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
+        let failed = match &status {
+            Ok(s) => !s.success(),
+            Err(_) => true,
+        };
+        if failed || !write_ok {
+            let msg = if !detail.is_empty() {
+                format!("The viewer could not start: {}", super::envelope::clip(&detail, 260))
+            } else if !write_ok {
+                "The program did not take its input.".to_string()
+            } else {
+                format!("The viewer exited immediately ({}).", status.ok().and_then(|s| s.code()).map(|c| format!("exit {c}")).unwrap_or_else(|| "signal".into()))
+            };
+            return Err(Fault::plain(msg));
         }
+        return Ok(pid);
+    }
+    // Still running: detach reaper and keep draining stderr in the background.
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+        let _ = stderr_task.await;
+    });
+    if !write_ok {
+        return Err(Fault::plain("The program did not take its input."));
     }
     Ok(pid)
 }

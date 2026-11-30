@@ -675,6 +675,11 @@ impl Controller {
         }
         let audits = self.journal.read_audit(&format!("operation:{}", op.operation_ref)).unwrap_or_default();
         let Some(resolution) = audits.last() else { return true };
+        if resolution.get("resolution").and_then(Value::as_str) == Some("superseded")
+            && resolution.get("actor").and_then(Value::as_str) == Some("controller")
+        {
+            return false;
+        }
         let refs: Vec<&str> = resolution.get("evidence_refs").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
         if resolution.get("resolution").and_then(Value::as_str) == Some("abandoned") || refs.is_empty() {
             return true;

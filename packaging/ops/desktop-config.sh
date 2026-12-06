@@ -46,7 +46,11 @@ if present then
       hl.exec_cmd("hyprctl plugin load " .. plugin)
     end)
   end
-  pcall(hl.config, { plugin = { cua = { enabled = true } } })
+  -- Only set plugin.cua.enabled once the plugin has registered it; Hyprland
+  -- records unknown keys as persistent config errors that pcall does not catch.
+  if hl.get_config and hl.get_config("plugin.cua.enabled") ~= nil then
+    pcall(hl.config, { plugin = { cua = { enabled = true } } })
+  end
 end
 
 -- Video must remain opaque even when Omarchy makes ordinary windows translucent.

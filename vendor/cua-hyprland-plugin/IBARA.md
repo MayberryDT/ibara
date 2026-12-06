@@ -89,6 +89,13 @@ ibara's changes are `ibara.patch`:
   sees the press. Escape and chords remain immediate. Cancellation during the
   interval releases captured keys and reports partial input, never no-dispatch.
 
+- **Hyprland 0.57+ internal API detection (6 December 2026).** Backported
+  `trycua/cua` commit `eedfffe` (#6495): CMake compile-checks the installed
+  Hyprland headers (`cua_detect_hyprland_window_api`) to select either
+  Hyprland 0.57+ (`mapped()`, `backend().isX11()`, `backend().pid()`,
+  `m_exclusiveKeyboardLSes`, `popupHead()`, `IPointer::isVirtual() const`) or legacy 0.56.2 internals instead of hard-pinning
+  `HYPRLAND_VERSION == 0.56.2`.
+
 Build and load it with `deploy/cua-plugin.sh` on each computer. The module must
 match the running Hyprland's ABI and GCC, so rebuild after every Hyprland
 update; replacing a loaded module needs a new desktop session.

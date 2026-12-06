@@ -189,7 +189,7 @@ Use these guides for more detail:
 
 ibara’s [core](LICENSE) and [Omarchy console plugin](https://github.com/MayberryDT/omarchy-ibara) use the MIT license. The console has its own repository for Omarchy’s plugin marketplace.
 
-[Cua](https://github.com/trycua/cua) provides the desktop driver and Hyprland plugin. Release 0.3.1 bundles Cua 0.34.1. The [vendored plugin changes](vendor/cua-hyprland-plugin/IBARA.md) retain their MIT license and notices.
+[Cua](https://github.com/trycua/cua) provides the desktop driver and Hyprland plugin. Release 0.3.14 bundles Cua 0.47.5. The [vendored plugin changes](vendor/cua-hyprland-plugin/IBARA.md) retain their MIT license and notices.
 
 Take Control uses separate GPL-3.0 programs:
 

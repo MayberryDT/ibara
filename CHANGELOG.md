@@ -1,3 +1,7 @@
+# 0.3.15
+
+- Fixed a duplicate `onLoginsChanged` signal handler in the bundled Omarchy console plugin (`Service.qml`) introduced in 0.3.14 that prevented the plugin service from loading and left the console unable to list computers.
+
 # 0.3.14
 
 - Hyprland 0.57+ and Omarchy 4.6 compatibility for the vendored Cua Hyprland plugin: replaced the hardcoded Hyprland 0.56.2 version pin with CMake header detection (`cua_detect_hyprland_window_api`) supporting both Hyprland 0.57+ (`mapped()`, `backend().isX11()`, `backend().pid()`, `m_exclusiveKeyboardLSes`, `popupHead()`, `IPointer::isVirtual() const`) and 0.56.2.

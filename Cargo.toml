@@ -1,6 +1,6 @@
 [package]
 name = "ibara"
-version = "0.3.14"
+version = "0.3.15"
 edition = "2024"
 license = "MIT"
 description = "ibara: use your computers from any other, by you and your agents"

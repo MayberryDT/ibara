@@ -1,3 +1,10 @@
+# 0.3.14
+
+- Hyprland 0.57+ and Omarchy 4.6 compatibility for the vendored Cua Hyprland plugin: replaced the hardcoded Hyprland 0.56.2 version pin with CMake header detection (`cua_detect_hyprland_window_api`) supporting both Hyprland 0.57+ (`mapped()`, `backend().isX11()`, `backend().pid()`, `m_exclusiveKeyboardLSes`, `popupHead()`, `IPointer::isVirtual() const`) and 0.56.2.
+- Guarded `plugin.cua.enabled` in `/opt/agent-computer/cua/hyprland.lua` with `hl.get_config("plugin.cua.enabled") ~= nil` so Hyprland never displays a persistent `unknown config key 'plugin.cua.enabled'` error banner when the plugin has not loaded yet or fails a rebuild.
+- Updated the bundled `cua-driver` from 0.34.1 to 0.47.5 so Hyprland 0.57+ IPC monitor replies (which omit `id` on an unused `specialWorkspace`) enumerate windows and capture screenshots cleanly.
+- Updated the bundled Omarchy console plugin so timed-out sign-in requests remain visible in the console.
+
 # 0.3.13
 
 - Native AMD VA-API hardware streaming in `ibara-screen`: added VA-API packed H.264 slice header emission so AMD Radeon GPUs stream directly with `h264_vaapi` instead of falling back to Sunshine.

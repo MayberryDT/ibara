@@ -33,6 +33,55 @@ impl Scope {
     }
 }
 
+/// Per-computer role tags, optional stock T3 Code environment ID, and dual-lane
+/// compute admission caps read from `~/.config/ibara/settings.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FleetConfig {
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_environment_id: Option<String>,
+    pub max_compute_jobs: u32,
+    pub max_cpu_pct: u8,
+    pub min_free_ram_gib: u64,
+    pub max_watts: u32,
+}
+
+impl Default for FleetConfig {
+    fn default() -> Self {
+        Self {
+            tags: Vec::new(),
+            t3_environment_id: None,
+            max_compute_jobs: 0,
+            max_cpu_pct: 85,
+            min_free_ram_gib: 2,
+            max_watts: 0,
+        }
+    }
+}
+
+/// Normalize comma/whitespace-separated role tags: lowercase `[a-z0-9_-]{1,32}`,
+/// deduplicated in order, capped at 16 entries; malformed tokens are dropped.
+pub fn parse_tags_str(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let token = part.trim().to_ascii_lowercase();
+        if token.is_empty() || token.len() > 32 {
+            continue;
+        }
+        if !token.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
+            continue;
+        }
+        if !out.contains(&token) {
+            out.push(token);
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Kind {
     Bool(bool),
@@ -121,6 +170,48 @@ const DEFS: &[Def] = &[
         title: "Computer Name",
         help: "Name this computer for people and agents.",
         kind: Kind::Text { max: 64, default: None },
+    },
+    Def {
+        section: "general",
+        key: "tags",
+        title: "Role Tags",
+        help: "Comma-separated capability tags for fleet routing (for example: gpu, video, 3d, code, browser).",
+        kind: Kind::Text { max: 240, default: Some("") },
+    },
+    Def {
+        section: "general",
+        key: "t3_environment_id",
+        title: "T3 Environment ID",
+        help: "Optional stock T3 Code linked environment ID returned by fleet recommendations.",
+        kind: Kind::Text { max: 128, default: Some("") },
+    },
+    Def {
+        section: "agents",
+        key: "max_compute_jobs",
+        title: "Concurrent Compute Slots",
+        help: "Maximum concurrent headless compute-lane tasks allowed alongside the desktop (0 disables compute lane).",
+        kind: Kind::Number { min: 0, max: 32, default: 0 },
+    },
+    Def {
+        section: "agents",
+        key: "max_cpu_pct",
+        title: "Compute CPU Ceiling (%)",
+        help: "Skip auto-routing and new compute tasks when CPU utilization is above this percentage.",
+        kind: Kind::Number { min: 10, max: 100, default: 85 },
+    },
+    Def {
+        section: "agents",
+        key: "min_free_ram_gib",
+        title: "Minimum Free RAM (GiB)",
+        help: "Skip auto-routing and new compute tasks when available RAM drops below this many GiB.",
+        kind: Kind::Number { min: 0, max: 512, default: 2 },
+    },
+    Def {
+        section: "agents",
+        key: "max_watts",
+        title: "Power Cap (Watts)",
+        help: "Optional watt guardrail for auto-routing and compute admission (0 disables power capping).",
+        kind: Kind::Number { min: 0, max: 5000, default: 0 },
     },
     Def {
         section: "display",
@@ -334,6 +425,39 @@ impl Values {
             Some("on") => true,
             Some("off") => false,
             _ => self.bool("fleet_ask_first"),
+        }
+    }
+
+    /// Normalized lowercase role tags from `[general].tags` (string or TOML array).
+    pub fn tags(&self) -> Vec<String> {
+        let Some(d) = def("tags") else { return Vec::new() };
+        let Some(item) = self.raw(d) else { return Vec::new() };
+        if let Some(s) = item.as_str() {
+            return parse_tags_str(s);
+        }
+        if let Some(arr) = item.as_array() {
+            let joined: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+            return parse_tags_str(&joined.join(","));
+        }
+        Vec::new()
+    }
+
+    /// Optional stock T3 Code linked environment ID from `[general].t3_environment_id`.
+    pub fn t3_environment_id(&self) -> Option<String> {
+        self.text("t3_environment_id")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Snapshot of this computer's fleet routing and dual-lane admission settings.
+    pub fn fleet_config(&self) -> FleetConfig {
+        FleetConfig {
+            tags: self.tags(),
+            t3_environment_id: self.t3_environment_id(),
+            max_compute_jobs: self.number("max_compute_jobs").clamp(0, 32) as u32,
+            max_cpu_pct: self.number("max_cpu_pct").clamp(10, 100) as u8,
+            min_free_ram_gib: self.number("min_free_ram_gib").clamp(0, 512) as u64,
+            max_watts: self.number("max_watts").clamp(0, 5000) as u32,
         }
     }
 
@@ -610,5 +734,22 @@ mod tests {
         assert!(!keys.contains(&"fleet_ask_first"));
         let ask = listed["settings"].as_array().unwrap().iter().find(|s| s["key"] == "ask_first").unwrap();
         assert_eq!(ask["choices"][0], json!({"value": "same", "label": "Same as in Settings (off)"}));
+    }
+
+    #[test]
+    fn fleet_config_normalizes_tags_and_falls_back_on_malformed_caps() {
+        let cfg = values("[general]\ntags = \"GPU, video, bad tag!, 3d, gpu, code_rust\"\nt3_environment_id = \" env_abc_123 \"\n[agents]\nmax_compute_jobs = 4\nmax_cpu_pct = 90\nmin_free_ram_gib = 8\nmax_watts = 450\n").fleet_config();
+        assert_eq!(cfg.tags, vec!["gpu", "video", "bad", "3d", "code_rust"]);
+        assert_eq!(cfg.t3_environment_id.as_deref(), Some("env_abc_123"));
+        assert_eq!(cfg.max_compute_jobs, 4);
+        assert_eq!(cfg.max_cpu_pct, 90);
+        assert_eq!(cfg.min_free_ram_gib, 8);
+        assert_eq!(cfg.max_watts, 450);
+
+        let arr = values("[general]\ntags = [\"GPU\", \"browser\", \"bad!tag\"]\n[agents]\nmax_compute_jobs = 999\nmax_cpu_pct = 2\nmax_watts = -5\n").fleet_config();
+        assert_eq!(arr.tags, vec!["gpu", "browser"]);
+        assert_eq!(arr.max_compute_jobs, 0);
+        assert_eq!(arr.max_cpu_pct, 85);
+        assert_eq!(arr.max_watts, 0);
     }
 }

@@ -90,6 +90,7 @@ fn task(task_ref: &str, state: &str, updated_at: &str) -> TaskRecord {
         visibility: "private".into(),
         owner_group: None,
         deliveries: vec![],
+        lane: "desktop".into(),
     }
 }
 
@@ -492,7 +493,7 @@ fn a_journal_paused_before_pause_origins_migrates_as_the_systems_pause() {
     drop(db);
     let (j, _) = open(&dir);
     assert_eq!(j.get_control().unwrap().pause_origin, Some(PauseOrigin::System));
-    assert_eq!(meta(j.db(), "core_schema_version").as_deref(), Some("6"));
+    assert_eq!(meta(j.db(), "core_schema_version").as_deref(), Some(CORE_SCHEMA_VERSION.to_string().as_str()));
 
     // A person's pause survives both a reopen and a restart during a lease.
     j.set_control(ControlPatch { pause_origin: Some(Some(PauseOrigin::Person)), ..Default::default() }).unwrap();
@@ -527,7 +528,7 @@ fn a_journal_from_before_task_windows_remembers_them_once_it_migrates() {
     db.execute_batch("DROP TABLE task_windows; UPDATE meta SET value = '5' WHERE key = 'core_schema_version';").unwrap();
     drop(db);
     let (j, _) = open(&dir);
-    assert_eq!(meta(j.db(), "core_schema_version").as_deref(), Some("6"));
+    assert_eq!(meta(j.db(), "core_schema_version").as_deref(), Some(CORE_SCHEMA_VERSION.to_string().as_str()));
     j.own_window("task_1", "0x2", 200, "mousepad", "notes.txt - Mousepad", None, "").unwrap();
     let owned: Vec<(String, i64)> = j.task_windows("task_1").unwrap().into_iter().map(|w| (w.address, w.pid)).collect();
     assert_eq!(owned, [("0x2".to_string(), 200)]);
@@ -744,7 +745,7 @@ fn real_journals_open_migrate_additively_and_keep_identity() {
         assert_eq!(meta(&after, "endpoint_identity").as_deref(), Some(identity.as_str()), "{host}");
         assert_eq!(meta(&after, "fingerprint_secret").as_deref(), Some(secret.as_str()), "{host}: secret changed");
         assert_eq!(meta(&after, "schema_version").as_deref(), Some("2"), "{host}: base version must stay Node-compatible");
-        assert_eq!(meta(&after, "core_schema_version").as_deref(), Some("6"), "{host}");
+        assert_eq!(meta(&after, "core_schema_version").as_deref(), Some(CORE_SCHEMA_VERSION.to_string().as_str()), "{host}");
         assert_eq!(counts(&after), rows_before, "{host}: rows changed (no retention cutoff reached in fixtures)");
         let running: i64 = after
             .query_row("SELECT COUNT(*) FROM operations WHERE dispatched = 1 AND json_extract(receipt, '$.execution') = 'running'", [], |r| r.get(0))
@@ -780,4 +781,38 @@ fn real_journal_fingerprints_recompute() {
         assert!(report.fingerprint_pass_rate.is_none_or(|r| r == 1.0), "{report:?}");
     }
     assert!(sampled > 0, "no stored fingerprint recomputed");
+}
+
+#[test]
+fn v6_journal_migrates_additively_to_v7_and_v8_is_refused_without_modification() {
+    let dir = tempdir();
+    let (j, _) = open(&dir);
+    j.put_task(&task("task_legacy_v6", "active", "2026-10-01T00:00:00Z")).unwrap();
+    j.db()
+        .execute_batch(
+            "DROP TABLE compute_leases;
+             ALTER TABLE tasks DROP COLUMN lane;
+             ALTER TABLE control_state DROP COLUMN compute_paused;
+             UPDATE meta SET value = '6' WHERE key = 'core_schema_version';",
+        )
+        .unwrap();
+    drop(j);
+
+    let (migrated, _) = open(&dir);
+    assert_eq!(meta(migrated.db(), "core_schema_version").as_deref(), Some("7"));
+    let loaded = migrated.get_task("task_legacy_v6").unwrap().expect("legacy task preserved");
+    assert_eq!(loaded.lane, "desktop");
+    assert!(!migrated.get_control().unwrap().compute_paused);
+    assert!(migrated.list_active_compute_leases().unwrap().is_empty());
+
+    migrated
+        .db()
+        .execute("UPDATE meta SET value = '8' WHERE key = 'core_schema_version'", [])
+        .unwrap();
+    drop(migrated);
+
+    let err = Journal::open(&dir, JournalOptions::default()).err().expect("v8 must be refused");
+    assert_eq!(err.code, "INTERNAL_ERROR");
+    let raw = rusqlite::Connection::open(dir.join("journal.sqlite")).unwrap();
+    assert_eq!(meta(&raw, "core_schema_version").as_deref(), Some("8"));
 }

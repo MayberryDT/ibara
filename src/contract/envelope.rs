@@ -137,6 +137,8 @@ pub struct Frame {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BeginResult {
     pub task_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<super::Lane>,
     pub computer: ComputerId,
     pub you: You,
     /// Absolute path of the task's workspace; relative paths in files,
@@ -376,8 +378,43 @@ pub struct ComputerSummary {
     pub metadata_capacity: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording: Option<Value>,
+    /// Live hardware & load telemetry; absent for older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<Value>,
+    /// Per-computer capability tags; empty for older peers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Optional stock T3 Code linked environment ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_environment_id: Option<String>,
+    /// Desktop & compute lane occupancy/capacity; absent for older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<Value>,
     /// One line.
     pub capabilities: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Recommendation {
+    pub computer_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_environment_id: Option<String>,
+    pub state: String,
+    pub lane: super::Lane,
+    pub headroom: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<Value>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExcludedComputer {
+    pub computer_id: String,
+    pub name: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -405,6 +442,7 @@ pub struct RefStatus {
 #[serde(untagged)]
 pub enum StatusResult {
     Fleet { computers: Vec<ComputerSummary> },
+    Recommend { recommended: Vec<Recommendation>, excluded: Vec<ExcludedComputer> },
     Help { tool: String, help: String },
     Ref(RefStatus),
 }

@@ -18,7 +18,7 @@ use crate::contract::{
     self, ActInput, ActResult, Action, BeginInput, BeginResult, BrowserAction, BrowserActInput, Check, CheckBasis, CheckState,
     CheckStatus, CheckpointInput, Cleanup, ComputerId, ComputerSummary, DeliveryState, DeliveryStatus, EffectClass, EntryKind,
     Envelope, ExecInput, Expectation, FileEntry, FilesInput, FilesOp, FilesResult, FinishInput, FinishResult, Frame, LeftOpen,
-    ObserveInput, ObserveResult, Outcome, ProceduresInput, ProceduresOp, RefStatus, Status, StatusInput, StatusResult, Step,
+    Lane, ObserveInput, ObserveResult, Outcome, PreferMode, ProceduresInput, ProceduresOp, RefStatus, Status, StatusInput, StatusResult, Step,
     StepOutcome, StepResult, Target, View, WaitFor, WaitInput, You, parse_input,
 };
 use crate::error::{IbaraError, Result, denied, invalid, unavailable};
@@ -415,19 +415,19 @@ impl Controller {
                 let input: ActInput = parse_input(tool, args)?;
                 let (task_ref, request_id) = (input.task_ref.to_string(), input.request_id.to_string());
                 let steps = input.into_steps().into_iter().map(StepSpec::Desktop).collect();
-                self.require_live_lease(principal, connection_id, &task_ref)?;
+                self.require_desktop_lease(principal, connection_id, &task_ref)?;
                 self.once(principal, &task_ref, &request_id, args, self.act(principal, connection_id, tool, &task_ref, &request_id, args, steps, gone)).await
             }
             "browser_act" => {
                 let input: BrowserActInput = parse_input(tool, args)?;
                 let (task_ref, request_id) = (input.task_ref.to_string(), input.request_id.to_string());
                 if let BrowserAction::SignIn(sign_in) = &input.action {
-                    self.require_live_lease(principal, connection_id, &task_ref)?;
+                    self.require_desktop_lease(principal, connection_id, &task_ref)?;
                     let work = self.sign_in_call(principal, connection_id, &task_ref, &request_id, args, &sign_in.sites, gone);
                     return self.once(principal, &task_ref, &request_id, args, work).await;
                 }
                 let steps = vec![StepSpec::Browser { action: input.action, expect: input.expect, effect: input.effect }];
-                self.require_live_lease(principal, connection_id, &task_ref)?;
+                self.require_desktop_lease(principal, connection_id, &task_ref)?;
                 self.once(principal, &task_ref, &request_id, args, self.act(principal, connection_id, tool, &task_ref, &request_id, args, steps, gone)).await
             }
             "computer_exec" => {
@@ -791,6 +791,10 @@ impl Controller {
         let capacity = self.journal.metadata_capacity()?;
         let mut state = self.availability()?.to_string();
         let mut capabilities = self.capability_line();
+        let sys = self.system_telemetry();
+        let cfg = self.fleet_config();
+        let lanes = self.lanes_summary();
+
         if capacity["state"] != "healthy" {
             if state == "ready" && capacity["state"] == "blocked" { state = "degraded".into(); }
             capabilities.push_str(&format!("; metadata capacity {} ({}/{} MiB; {})",
@@ -808,6 +812,10 @@ impl Controller {
             capabilities,
             metadata_capacity: Some(capacity),
             recording: Some(self.facts.borrow().health()),
+            system: Some(json!(sys)),
+            tags: cfg.tags,
+            t3_environment_id: cfg.t3_environment_id,
+            lanes: Some(lanes),
         })
     }
 
@@ -828,6 +836,19 @@ impl Controller {
         if self.capabilities.borrow().is_empty() {
             self.refresh_capabilities().await?;
         }
+        if let Some(rec) = input.recommend {
+            let summary = self.computer_summary(principal, connection_id, agent)?;
+            let agents_allowed = crate::access::Access::load(&self.journal)?
+                .is_none_or(|a| a.rule(agent, "agents", self.now_ms()) != Rule::Deny);
+            let cand = crate::operator::routing::Candidate::from_summary_json(&json!(summary), agents_allowed);
+            let list: Vec<_> = cand.into_iter().collect();
+            let lane = rec.lane.unwrap_or(Lane::Desktop);
+            let decision = crate::operator::routing::evaluate(&list, lane, rec.require.as_ref(), PreferMode::LeastLoaded, "local");
+            return Ok(Reply::ok(
+                StatusResult::Recommend { recommended: decision.recommended, excluded: decision.excluded },
+                None,
+            ));
+        }
         let Some(reference) = input.reference.map(|r| r.into_string()) else {
             let summary = self.computer_summary(principal, connection_id, agent)?;
             let mut reply=Reply::ok(StatusResult::Fleet { computers: vec![summary] }, None);
@@ -843,7 +864,12 @@ impl Controller {
                 (self.ended(&reference, "computer", "Not a computer this connection reaches."), None)
             } else {
                 let s = self.computer_summary(principal, connection_id, agent)?;
-                let children = self.journal.get_active_lease()?.filter(|l| l.principal == principal).map(|l| vec![l.task_ref]).unwrap_or_default();
+                let mut children: Vec<String> = self.journal.get_active_lease()?.filter(|l| l.principal == principal).map(|l| l.task_ref).into_iter().collect();
+                for cl in self.journal.list_active_compute_leases()? {
+                    if cl.principal == principal {
+                        children.push(cl.task_ref);
+                    }
+                }
                 (
                     RefStatus {
                         details: s.metadata_capacity.clone().map(|capacity| json!({"metadata_capacity":capacity,"recording":s.recording})),
@@ -884,8 +910,13 @@ impl Controller {
             return Ok((self.ended(reference, "task", "No such task for you."), None));
         };
         let statuses = self.evaluate_task_checks(&mut task, &[], false).await?;
-        let live = self.journal.get_active_lease()?.is_some_and(|l| l.task_ref == task.task_ref);
-        let mine = self.journal.get_active_lease()?.is_some_and(|l| l.task_ref == task.task_ref && self.holds_lease(&l, principal, connection_id, agent));
+        let active_lease = if task.lane == "compute" {
+            self.journal.get_active_compute_lease_for_task(&task.task_ref)?
+        } else {
+            self.journal.get_active_lease()?.filter(|l| l.task_ref == task.task_ref)
+        };
+        let live = active_lease.is_some();
+        let mine = active_lease.as_ref().is_some_and(|l| self.holds_lease(l, principal, connection_id, agent));
         let unknown = self.unknown_operations(&task.task_ref);
         let attention = self.journal.list_attention(Some("open"), Some(&task.task_ref), 10)?;
         let recent = self.journal.list_operations_for_task(&task.task_ref, 10, None)?;
@@ -902,12 +933,14 @@ impl Controller {
         let (met, total) = (statuses.iter().filter(|s| s.state == CheckState::Met).count(), statuses.len());
         let jobs = self.storage.task_jobs(&task.task_ref, Some(principal))?;
         let active_jobs = self.storage.active_job_count(Some(&task.task_ref));
-        let lease = self.journal.get_active_lease()?.filter(|l| l.task_ref == task.task_ref);
+        let lease = active_lease;
         let disconnected = lease.as_ref().is_some_and(|l|self.connection_gone(&l.connection_id));
+        let resource_name = if task.lane == "compute" { "compute_slot" } else { "computer_exclusive" };
         let work = json!({
             "work_ref": task.task_ref,
+            "lane": task.lane,
             "workspace": self.storage.workspace(&task.task_ref, false)?.to_string_lossy(),
-            "resources": if live { vec!["computer_exclusive"] } else { Vec::<&str>::new() },
+            "resources": if live { vec![resource_name] } else { Vec::<&str>::new() },
             "connection": if !live { "ended" } else if disconnected { "disconnected" } else { "connected" },
             "active_jobs": active_jobs,
             "jobs": jobs.iter().map(|j| json!({"job_ref":j["job_ref"],"state":j["state"],"termination_confirmed":j["termination_confirmed"],"runtime_limit_ms":j["runtime_limit_ms"],"deadline_at":j["deadline_at"]})).collect::<Vec<_>>(),
@@ -1304,6 +1337,9 @@ impl Controller {
     }
 
     async fn begin_fresh(&self, principal: &str, connection_id: &str, agent: &str, input: &BeginInput, op: &OperationRecord) -> Result<Reply> {
+        if input.lane == Some(Lane::Compute) {
+            return self.begin_compute_fresh(principal, connection_id, agent, input, op).await;
+        }
         let control = self.journal.get_control()?;
         if control.human_control {
             if let Some(wait) = self.system_wait(&control) {
@@ -1333,7 +1369,7 @@ impl Controller {
             }
             return Err(self.held_elsewhere());
         }
-        if self.journal.get_control()?.unsettled || self.settling.get() || self.queue_depth.get() > 0 || self.storage.has_active_jobs(None) {
+        if self.journal.get_control()?.unsettled || self.settling.get() || self.queue_depth.get() > 0 || self.has_active_desktop_jobs() {
             self.journal.set_control(crate::store::ControlPatch { unsettled: Some(true), ..Default::default() })?;
             if (self.disposable_desktop)() && self.journal.desktop_reset()?["state"] == "blocked" {
                 return Err(fail("CONTROL_UNSETTLED", "The disposable desktop has not reached zero windows, even after ending the apps left open.", false)
@@ -1400,6 +1436,7 @@ impl Controller {
             visibility: "private".into(),
             owner_group: None,
             deliveries,
+            lane: "desktop".into(),
         };
         let lease = LeaseRecord {
             generation: id("lease"),
@@ -1454,6 +1491,7 @@ impl Controller {
         };
         let result = BeginResult {
             task_ref: task_ref.clone(),
+            lane: Some(Lane::Desktop),
             computer: ComputerId { id: self.computer_id.clone(), name: self.computer_name() },
             you: You { agent: agent.to_string(), principal: principal.to_string() },
             workspace: workspace.to_string_lossy().into_owned(),
@@ -1465,10 +1503,209 @@ impl Controller {
         Ok(Reply::ok(result, Some(&task_ref)))
     }
 
+    /// Acquire one concurrent headless compute-lane slot without touching the
+    /// desktop, cursor, or exclusive desktop lease.
+    async fn begin_compute_fresh(
+        &self,
+        principal: &str,
+        connection_id: &str,
+        agent: &str,
+        input: &BeginInput,
+        op: &OperationRecord,
+    ) -> Result<Reply> {
+        let control = self.journal.get_control()?;
+        let compute_paused = control.compute_paused || (control.paused && control.pause_origin == Some(crate::store::PauseOrigin::System));
+        if compute_paused {
+            return Err(self
+                .system_wait(&control)
+                .map(|w| w.refusal())
+                .unwrap_or_else(|| fail("HUMAN_CONTROL", "A person paused all agents on this computer.", true))
+                .with("execution_not_started", true));
+        }
+        let cfg = self.fleet_config();
+        if cfg.max_compute_jobs == 0 {
+            return Err(fail(
+                "CAPABILITY_UNAVAILABLE",
+                "Compute lane is disabled on this computer (set agents.max_compute_jobs > 0 in settings.toml to enable).",
+                false,
+            )
+            .with("execution_not_started", true));
+        }
+        let active = self.journal.list_active_compute_leases()?;
+        if active.len() >= cfg.max_compute_jobs as usize {
+            return Err(fail(
+                "BUSY",
+                format!("All compute slots on {} are in use ({}/{}).", self.computer_name(), active.len(), cfg.max_compute_jobs),
+                true,
+            )
+            .with("execution_not_started", true));
+        }
+        let sys = self.system_telemetry();
+        if sys.cpu_pct > cfg.max_cpu_pct {
+            return Err(fail(
+                "BUSY",
+                format!("{} CPU load {}% exceeds its {}% admission cap.", self.computer_name(), sys.cpu_pct, cfg.max_cpu_pct),
+                true,
+            )
+            .with("execution_not_started", true));
+        }
+        if cfg.min_free_ram_gib > 0 && sys.ram_free_mib < cfg.min_free_ram_gib.saturating_mul(1024) {
+            return Err(fail(
+                "BUSY",
+                format!(
+                    "{} free RAM {:.1} GiB is below its {} GiB minimum.",
+                    self.computer_name(),
+                    sys.ram_free_mib as f64 / 1024.0,
+                    cfg.min_free_ram_gib
+                ),
+                true,
+            )
+            .with("execution_not_started", true));
+        }
+        if cfg.max_watts > 0 && sys.watts.is_some_and(|w| w > cfg.max_watts) {
+            return Err(fail(
+                "BUSY",
+                format!("{} power draw {}W exceeds its {}W cap.", self.computer_name(), sys.watts.unwrap_or(0), cfg.max_watts),
+                true,
+            )
+            .with("execution_not_started", true));
+        }
+        let capabilities = self.refresh_capabilities().await?;
+        let disk_unavailable = capabilities
+            .iter()
+            .any(|c| c.get("name").and_then(Value::as_str) == Some("storage.disk") && c.get("status").and_then(Value::as_str) == Some("unavailable"));
+        if disk_unavailable {
+            return Err(fail("BUDGET_EXCEEDED", "Insufficient free disk space to start a compute task.", false)
+                .with("execution_not_started", true));
+        }
+        let task_ref = id("task");
+        let workspace = self.storage.workspace(&task_ref, true)?;
+        for (i, spec) in input.checks.iter().enumerate() {
+            if let Some(check) = &spec.check {
+                self.refuse_impossible_check(&task_ref, principal, i, check, &capabilities)?;
+            }
+        }
+        let deliver_host = match &input.deliver {
+            Some(d) => {
+                super::checks::destination_path("deliver.path", &d.path)?;
+                Some(self.delivery_host(principal, "deliver.host", &d.host)?)
+            }
+            None => None,
+        };
+        let now_ms = self.now_ms();
+        let now = self.now_iso();
+        let criteria: Vec<Value> = input
+            .checks
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": c.id,
+                    "description": c.description,
+                    "check": c.check,
+                    "basis": if c.check.is_some() { "automatic" } else { "your_assessment" },
+                    "required": true,
+                    "state": "pending",
+                })
+            })
+            .collect();
+        let deliveries: Vec<Value> = input
+            .deliver
+            .iter()
+            .zip(&deliver_host)
+            .map(|(d, host)| json!({ "id": "deliver", "destination": "artifact_collection", "host_id": host, "destination_path": d.path, "required": true, "revision": 1 }))
+            .collect();
+        let task = TaskRecord {
+            task_ref: task_ref.clone(),
+            principal: principal.to_string(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            state: "active".into(),
+            goal: input.goal.clone(),
+            success_criteria: criteria,
+            budgets: json!({ "active_control_seconds": null, "max_actions": null, "text_chars": 12000, "image_count": null, "max_download_bytes": 67108864, "max_task_tabs": 0, "max_wait_ms": 600000 }),
+            client_flags: json!({ "agent": agent, "lane": "compute" }),
+            authorization_ref: None,
+            required_capabilities: Vec::new(),
+            control_started_ms: Some(now_ms),
+            last_charge_ms: Some(now_ms),
+            active_control_used_ms: 0,
+            actions_used: 0,
+            images_used: 0,
+            last_checkpoint_ref: None,
+            completion: None,
+            contract_version: "4".into(),
+            visibility: "private".into(),
+            owner_group: None,
+            deliveries,
+            lane: "compute".into(),
+        };
+        let lease = LeaseRecord {
+            generation: id("lease"),
+            task_ref: task_ref.clone(),
+            principal: principal.to_string(),
+            connection_id: connection_id.to_string(),
+            epoch: self.epoch.clone(),
+            acquired_at: now.clone(),
+            last_heartbeat_at: now.clone(),
+            last_heartbeat_ms: now_ms,
+            idle_expires_at_ms: now_ms + self.idle_expiry_ms,
+            state: "active".into(),
+            reason: None,
+        };
+        self.journal.put_task(&task)?;
+        self.journal.put_compute_lease(&lease)?;
+        let mut update = OperationPatch::at(self.now_iso());
+        update.task_ref = Some(Some(task_ref.clone()));
+        self.journal.update_operation(&op.operation_ref, update)?;
+        self.timeline(
+            "compute_task_began",
+            Some(&task_ref),
+            agent,
+            &squash(&input.goal, 200),
+            json!({ "principal": principal, "lane": "compute" }),
+        );
+        let frame = Frame {
+            frame_ref: id("frame"),
+            revision: 0,
+            captured_at: now,
+            covered: "compute lane (headless)".into(),
+            cost_bytes: 0,
+            lines: vec![
+                format!("compute slot {}/{} · {}", active.len() + 1, cfg.max_compute_jobs, sys.compact_line()),
+                "headless compute lane: use computer_exec, computer_files, computer_wait, computer_checkpoint, computer_status, computer_finish.".into(),
+            ],
+            choices: Vec::new(),
+            next_richer: None,
+            next_cursor: None,
+        };
+        let checks = input
+            .checks
+            .iter()
+            .map(|c| CheckStatus {
+                id: c.id.to_string(),
+                basis: if c.check.is_some() { CheckBasis::Automatic } else { CheckBasis::YourAssessment },
+                state: CheckState::Pending,
+                detail: None,
+            })
+            .collect();
+        let result = BeginResult {
+            task_ref: task_ref.clone(),
+            lane: Some(Lane::Compute),
+            computer: ComputerId { id: self.computer_id.clone(), name: self.computer_name() },
+            you: You { agent: agent.to_string(), principal: principal.to_string() },
+            workspace: workspace.to_string_lossy().into_owned(),
+            checks,
+            frame,
+            notes: Vec::new(),
+            logins: Vec::new(),
+        };
+        Ok(Reply::ok(result, Some(&task_ref)))
+    }
+
     // ---- computer_observe -------------------------------------------------------------
 
     async fn observe(&self, principal: &str, connection_id: &str, input: ObserveInput) -> Result<Reply> {
-        let lease = self.require_live_lease(principal, connection_id, input.task_ref.as_str())?;
+        let lease = self.require_desktop_lease(principal, connection_id, input.task_ref.as_str())?;
         let mut task = self.task(&lease.task_ref)?;
         let charge = if matches!(input.view, View::Image | View::Screen) { Charge::Image } else { Charge::Control };
         self.charge(&mut task, charge)?;
@@ -1488,7 +1725,7 @@ impl Controller {
 
     #[allow(clippy::too_many_arguments)]
     async fn act(&self, principal: &str, connection_id: &str, tool: &str, task_ref: &str, request_id: &str, args: &Value, steps: Vec<StepSpec>, gone: &Cancel) -> Result<Reply> {
-        let lease = self.require_live_lease(principal, connection_id, task_ref)?;
+        let lease = self.require_desktop_lease(principal, connection_id, task_ref)?;
         let mut task = self.task(task_ref)?;
         self.charge(&mut task, Charge::Action)?;
         let ctx = CallCtx { principal, task_ref, request_id, session: connection_id, tool, lease: &lease, gone };
@@ -3206,7 +3443,10 @@ impl Controller {
         let mut storage_ctx = Context::new(ctx.task_ref, ctx.principal, &self.epoch);
         storage_ctx.request_id = Some(ctx.request_id.to_string());
         storage_ctx.operation_ref = Some(op_ref.clone());
-        storage_ctx.signal = Some(signal);
+        let is_compute = self.journal.get_task(ctx.task_ref).ok().flatten().is_some_and(|t| t.lane == "compute");
+        if !is_compute {
+            storage_ctx.signal = Some(signal);
+        }
         storage_ctx.authority = Some(self.reader.authority(ctx.principal, ctx.task_ref, &ctx.lease.generation, &ctx.lease.connection_id));
         self.note_step(ctx.task_ref, &ask.doing);
         self.mark_effect(Some(ctx.task_ref));
@@ -3694,8 +3934,15 @@ impl Controller {
             return Err(refused);
         }
         let over = matches!(self.task(task_ref)?.state.as_str(), "completed" | "partial" | "cancelled" | "blocked");
-        let held_elsewhere = self.journal.get_active_lease()?.is_some_and(|l| l.task_ref == task_ref
-            && (l.principal != principal || l.connection_id != connection_id));
+        let task_lane = self.task(task_ref)?.lane;
+        let held_elsewhere = if task_lane == "compute" {
+            self.journal
+                .get_active_compute_lease_for_task(task_ref)?
+                .is_some_and(|l| l.principal != principal || l.connection_id != connection_id)
+        } else {
+            self.journal.get_active_lease()?.is_some_and(|l| l.task_ref == task_ref
+                && (l.principal != principal || l.connection_id != connection_id))
+        };
         if over || held_elsewhere {
             return Err(refused);
         }
@@ -3797,8 +4044,9 @@ impl Controller {
             many => notes.push(format!("ibara could not read what {} name, so your assessments of them count; checks say why.", quoted_list(many))),
         }
         let unknown = self.unknown_operations(&task_ref);
-        let keep = if lease.is_some() { None } else { self.computer_is_taken()? };
-        let mut cleanup = if (self.disposable_desktop)() { Cleanup::default() } else { self.cleanup(&task_ref, keep).await };
+        let is_compute = task.lane == "compute";
+        let keep = if is_compute || lease.is_some() { None } else { self.computer_is_taken()? };
+        let mut cleanup = if is_compute || (self.disposable_desktop)() { Cleanup::default() } else { self.cleanup(&task_ref, keep).await };
         let delivery = task.deliveries.first().map(|d| {
             let verified = self.storage.delivery_verified(&task_ref, d);
             DeliveryStatus {
@@ -3812,7 +4060,17 @@ impl Controller {
         receipt.insert("execution".into(), json!("running"));
         receipt.insert("summary".into(), json!(if lease.is_some() { "Finish releasing control." } else { "Finish recording the outcome." }));
         self.save_receipt(&op.operation_ref, &receipt, Some(true))?;
-        if let Some(lease) = &lease {
+        let mut compute_settled = true;
+        if is_compute {
+            if let Some(lease) = &lease {
+                compute_settled = self.release_compute_lease(lease.clone(), Release::Finished).await?;
+            } else if let Some(cl) = self.journal.get_active_compute_lease_for_task(&task_ref)?
+                && cl.principal == principal
+                && cl.connection_id == connection_id
+            {
+                compute_settled = self.release_compute_lease(cl, Release::Finished).await?;
+            }
+        } else if let Some(lease) = &lease {
             self.release_lease(Some(lease.clone()), Release::Finished, true).await?;
         } else if self.journal.get_active_lease()?.is_some_and(|l| l.task_ref == task_ref
             && l.principal == principal && l.connection_id == connection_id)
@@ -3821,7 +4079,7 @@ impl Controller {
             // releasing input held by its person. Its work already settled.
             self.journal.revoke_active_leases("finished", self.now_ms())?;
         }
-        if (self.disposable_desktop)() {
+        if !is_compute && (self.disposable_desktop)() {
             if lease.is_none() && keep.is_none() {
                 self.release_lease(None, Release::Finished, true).await?;
             }
@@ -3840,7 +4098,7 @@ impl Controller {
             }
         }
         let control = self.journal.get_control()?;
-        let complete = !control.unsettled
+        let complete = (if is_compute { compute_settled } else { !control.unsettled })
             && unknown.is_empty()
             && checks.iter().all(|c| c.state == CheckState::Met)
             && deliveries_verified;

@@ -34,6 +34,13 @@ pub struct TaskRecord {
     pub visibility: String,
     pub owner_group: Option<String>,
     pub deliveries: Vec<Value>,
+    /// Execution lane: `desktop` (default) or `compute`.
+    #[serde(default = "default_lane")]
+    pub lane: String,
+}
+
+fn default_lane() -> String {
+    "desktop".into()
 }
 
 /// `LeaseRecord` (journal.ts:55). `state` ∈ `active | revoked | expired`.
@@ -156,6 +163,10 @@ pub struct ControlState {
     pub session_hint: bool,
     /// Set while paused; `None` once resumed.
     pub pause_origin: Option<PauseOrigin>,
+    /// True when Pause All / Emergency Stop / system restart also paused the compute lane.
+    /// Ordinary desktop Take Control leaves `compute_paused` false.
+    #[serde(default)]
+    pub compute_paused: bool,
 }
 
 impl ControlState {
@@ -175,6 +186,7 @@ pub struct ControlPatch {
     pub epoch: Option<String>,
     pub session_hint: Option<bool>,
     pub pause_origin: Option<Option<PauseOrigin>>,
+    pub compute_paused: Option<bool>,
 }
 
 /// `StoredRecord` (journal.ts:99): an evidence record found by ref.

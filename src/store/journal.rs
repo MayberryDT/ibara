@@ -208,7 +208,26 @@ impl Journal {
             tx.execute("UPDATE leases SET state = 'revoked', reason = 'controller_restart' WHERE state = 'active'", [])?;
             // A restart during a lease is the system's pause; a person's pause stays theirs.
             tx.execute(
-                "UPDATE control_state SET human_control = 1, paused = 1, unsettled = 1,
+                "UPDATE control_state SET human_control = 1, paused = 1, compute_paused = 1, unsettled = 1,
+                   pause_origin = CASE WHEN pause_origin = 'person' AND (paused = 1 OR human_control = 1) THEN 'person' ELSE 'system' END
+                 WHERE id = 1",
+                [],
+            )?;
+        }
+        let active_compute: Vec<LeaseRecord> = {
+            let mut stmt = tx.prepare("SELECT * FROM compute_leases WHERE state = 'active'")?;
+            stmt.query_map([], lease_from_row)?.collect::<rusqlite::Result<_>>()?
+        };
+        if !active_compute.is_empty() {
+            for cl in &active_compute {
+                tx.execute(
+                    "UPDATE tasks SET state = 'interrupted', last_charge_ms = NULL, updated_at = ? WHERE task_ref = ? AND state IN ('active', 'created')",
+                    params![now_iso, cl.task_ref],
+                )?;
+            }
+            tx.execute("UPDATE compute_leases SET state = 'revoked', reason = 'controller_restart' WHERE state = 'active'", [])?;
+            tx.execute(
+                "UPDATE control_state SET compute_paused = 1, paused = 1, unsettled = 1,
                    pause_origin = CASE WHEN pause_origin = 'person' AND (paused = 1 OR human_control = 1) THEN 'person' ELSE 'system' END
                  WHERE id = 1",
                 [],
@@ -261,7 +280,7 @@ impl Journal {
     /// `getControl` (journal.ts:237). Columns are read by name (their order differs by machine).
     pub fn get_control(&self) -> Result<ControlState> {
         Ok(self.db.prepare_cached(
-            "SELECT human_control, paused, unsettled, settling_generation, epoch, session_hint, pause_origin FROM control_state WHERE id = 1",
+            "SELECT human_control, paused, unsettled, settling_generation, epoch, session_hint, pause_origin, compute_paused FROM control_state WHERE id = 1",
         )?
         .query_row([], |r| {
             Ok(ControlState {
@@ -272,6 +291,7 @@ impl Journal {
                 epoch: r.get("epoch")?,
                 session_hint: get_i64(r, "session_hint")? != 0,
                 pause_origin: r.get::<_, Option<String>>("pause_origin")?.as_deref().and_then(PauseOrigin::parse),
+                compute_paused: get_i64(r, "compute_paused")? != 0,
             })
         })?)
     }
@@ -287,9 +307,10 @@ impl Journal {
             epoch: patch.epoch.unwrap_or(current.epoch),
             session_hint: patch.session_hint.unwrap_or(current.session_hint),
             pause_origin: patch.pause_origin.unwrap_or(current.pause_origin),
+            compute_paused: patch.compute_paused.unwrap_or(current.compute_paused),
         };
         self.db.prepare_cached(
-            "UPDATE control_state SET human_control = ?, paused = ?, unsettled = ?, settling_generation = ?, epoch = ?, session_hint = ?, pause_origin = ? WHERE id = 1",
+            "UPDATE control_state SET human_control = ?, paused = ?, unsettled = ?, settling_generation = ?, epoch = ?, session_hint = ?, pause_origin = ?, compute_paused = ? WHERE id = 1",
         )?
         .execute(params![
             next.human_control as i64,
@@ -298,7 +319,8 @@ impl Journal {
             next.settling_generation,
             next.epoch,
             next.session_hint as i64,
-            next.pause_origin.map(PauseOrigin::as_str)
+            next.pause_origin.map(PauseOrigin::as_str),
+            next.compute_paused as i64
         ])?;
         Ok(next)
     }
@@ -328,8 +350,8 @@ impl Journal {
             "INSERT INTO tasks(
         task_ref, principal, created_at, updated_at, state, goal, success_criteria, budgets, client_flags,
         authorization_ref, required_capabilities, control_started_ms, last_charge_ms, active_control_used_ms,
-        actions_used, images_used, last_checkpoint_ref, completion, contract_version, visibility, owner_group, deliveries
-      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+        actions_used, images_used, last_checkpoint_ref, completion, contract_version, visibility, owner_group, deliveries, lane
+      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
       ON CONFLICT(task_ref) DO UPDATE SET
         principal = excluded.principal,
         updated_at = excluded.updated_at,
@@ -350,7 +372,8 @@ impl Journal {
         contract_version = excluded.contract_version,
         visibility = excluded.visibility,
         owner_group = excluded.owner_group,
-        deliveries = excluded.deliveries",
+        deliveries = excluded.deliveries,
+        lane = excluded.lane",
         )?
         .execute(params![
             task.task_ref,
@@ -375,6 +398,7 @@ impl Journal {
             task.visibility,
             task.owner_group,
             serde_json::to_string(&task.deliveries).unwrap_or_else(|_| "[]".into()),
+            if task.lane == "compute" { "compute" } else { "desktop" },
         ])?;
         Ok(())
     }
@@ -923,6 +947,85 @@ impl Journal {
     pub fn expire_lease(&self, generation: &str, reason: &str) -> Result<()> {
         self.db
             .prepare_cached("UPDATE leases SET state = 'expired', reason = ? WHERE generation = ? AND state = 'active'")?
+            .execute(params![reason, generation])?;
+        Ok(())
+    }
+
+    // ---- compute lane leases (concurrent headless slots) --------------------
+
+    pub fn put_compute_lease(&self, lease: &LeaseRecord) -> Result<()> {
+        self.db.prepare_cached(
+            "INSERT INTO compute_leases(generation, task_ref, principal, connection_id, epoch, acquired_at, last_heartbeat_at, last_heartbeat_ms, idle_expires_at_ms, state, reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(generation) DO UPDATE SET
+         last_heartbeat_at = excluded.last_heartbeat_at,
+         last_heartbeat_ms = excluded.last_heartbeat_ms,
+         idle_expires_at_ms = excluded.idle_expires_at_ms,
+         state = excluded.state,
+         reason = excluded.reason,
+         connection_id = excluded.connection_id",
+        )?
+        .execute(params![
+            lease.generation,
+            lease.task_ref,
+            lease.principal,
+            lease.connection_id,
+            lease.epoch,
+            lease.acquired_at,
+            lease.last_heartbeat_at,
+            lease.last_heartbeat_ms,
+            lease.idle_expires_at_ms,
+            lease.state,
+            lease.reason
+        ])?;
+        self.reopen(Some(lease.task_ref.as_str()))
+    }
+
+    pub fn get_active_compute_lease_for_task(&self, task_ref: &str) -> Result<Option<LeaseRecord>> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT * FROM compute_leases WHERE task_ref = ? AND state = 'active' ORDER BY acquired_at DESC LIMIT 1")?
+            .query_row([task_ref], lease_from_row)
+            .optional()?)
+    }
+
+    pub fn list_active_compute_leases(&self) -> Result<Vec<LeaseRecord>> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT * FROM compute_leases WHERE state = 'active' ORDER BY acquired_at ASC")?
+            .query_map([], lease_from_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn list_compute_leases_for_task(&self, task_ref: &str) -> Result<Vec<LeaseRecord>> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT * FROM compute_leases WHERE task_ref = ? ORDER BY acquired_at DESC")?
+            .query_map([task_ref], lease_from_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn revoke_compute_lease(&self, generation: &str, reason: &str) -> Result<()> {
+        self.db
+            .prepare_cached("UPDATE compute_leases SET state = 'revoked', reason = ? WHERE generation = ? AND state = 'active'")?
+            .execute(params![reason, generation])?;
+        Ok(())
+    }
+
+    pub fn revoke_all_active_compute_leases(&self, reason: &str, at_ms: i64) -> Result<Vec<LeaseRecord>> {
+        let active = self.list_active_compute_leases()?;
+        self.db
+            .prepare_cached("UPDATE compute_leases SET state = 'revoked', reason = ? WHERE state = 'active'")?
+            .execute([reason])?;
+        Ok(active
+            .into_iter()
+            .map(|lease| LeaseRecord { state: "revoked".into(), reason: Some(reason.to_string()), last_heartbeat_ms: at_ms, ..lease })
+            .collect())
+    }
+
+    pub fn expire_compute_lease(&self, generation: &str, reason: &str) -> Result<()> {
+        self.db
+            .prepare_cached("UPDATE compute_leases SET state = 'expired', reason = ? WHERE generation = ? AND state = 'active'")?
             .execute(params![reason, generation])?;
         Ok(())
     }
@@ -1675,6 +1778,7 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<TaskRecord> {
         visibility: if visibility.as_deref() == Some("shared") { "shared" } else { "private" }.into(),
         owner_group: r.get("owner_group")?,
         deliveries: json_array_col(r, "deliveries")?,
+        lane: r.get::<_, Option<String>>("lane").ok().flatten().filter(|v| v == "compute").unwrap_or_else(|| "desktop".into()),
     })
 }
 

@@ -474,14 +474,23 @@ impl Router {
         };
         let reference = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
         match name.as_str() {
-            "computer_status" => match reference("ref") {
-                None => self.fleet_status(call, &fleet).await,
-                Some(r) if r.starts_with("help:") => Some(self.local_help(&r, fleet.len())),
-                Some(r) => match self.owner(call, &r, &fleet).await? {
-                    Some(target) => self.send(call, &target, message).await,
-                    None => Some(self.local_ok(StatusResult::Ref(ended(&r)), fleet.len())),
-                },
-            },
+            "computer_status" => {
+                if args.get("recommend").is_some_and(|v| !v.is_null()) {
+                    let parsed: crate::contract::StatusInput = match crate::contract::parse_input("computer_status", &args) {
+                        Ok(p) => p,
+                        Err(e) => return Some(self.local_error(&e, fleet.len())),
+                    };
+                    return self.fleet_recommend(call, &fleet, parsed.recommend.unwrap_or_default()).await;
+                }
+                match reference("ref") {
+                    None => self.fleet_status(call, &fleet).await,
+                    Some(r) if r.starts_with("help:") => Some(self.local_help(&r, fleet.len())),
+                    Some(r) => match self.owner(call, &r, &fleet).await? {
+                        Some(target) => self.send(call, &target, message).await,
+                        None => Some(self.local_ok(StatusResult::Ref(ended(&r)), fleet.len())),
+                    },
+                }
+            }
             "computer_begin" if reference("computer").is_none_or(|s|s.trim().is_empty()) => self.begin_any(call, message, &fleet).await,
             "computer_begin" => {
                 let target = match pick(&fleet, reference("computer").as_deref()) {
@@ -541,16 +550,58 @@ impl Router {
         let route=|candidate:Option<&str>,refused:Option<&str>| -> Result<Option<String>> {
             OperatorDirectory::open(self.database())?.auto_begin_route(&key,&fingerprint,candidate,refused)
         };
+        let parsed_begin: crate::contract::BeginInput = match crate::contract::parse_input("computer_begin", &args) {
+            Ok(p) => p,
+            Err(e) => return Some(self.local_error(&e, fleet.len())),
+        };
+        let lane = parsed_begin.lane.unwrap_or(crate::contract::Lane::Desktop);
+        let prefer = parsed_begin.prefer.unwrap_or_else(|| {
+            if parsed_begin.require.is_some() || lane == crate::contract::Lane::Compute {
+                crate::contract::PreferMode::LeastLoaded
+            } else {
+                crate::contract::PreferMode::Spread
+            }
+        });
         let bound=match route(None,None) {Ok(bound)=>bound,Err(e)=>return Some(self.local_error(&e,fleet.len()))};
         let answers=if bound.is_none() {self.ask_all(call,fleet,json!({})).await?} else {Vec::new()};
-        let mut ready:Vec<Target>=answers.iter().filter_map(|(t,a)|match a {
-            Answer::Result{envelope:Some(e),..} if e["status"]=="ok" && e.pointer("/result/access/capabilities/agents").and_then(Value::as_str)!=Some("deny")
-                && e.pointer("/result/computers").and_then(Value::as_array).is_some_and(|cs|cs.iter().any(|c|c["state"]=="ready"))=>Some(t.clone()),
-            _=>None,
-        }).collect();
-        // Stable request-specific ordering spreads unrelated agents across free
-        // computers; replay goes to the durable binding, regardless of readiness.
-        ready.sort_by_key(|t|Sha256::digest(format!("{key}:{}",t.computer_id).as_bytes()).to_vec());
+        let (mut ready, decision): (Vec<Target>, Option<super::routing::RoutingDecision>) = if bound.is_none() {
+            let mut candidates = Vec::new();
+            let mut unreachable_notes = Vec::new();
+            for (t, a) in &answers {
+                match a {
+                    Answer::Result { envelope: Some(e), .. } if e["status"] == "ok" => {
+                        let allowed = e.pointer("/result/access/capabilities/agents").and_then(Value::as_str) != Some("deny");
+                        if let Some(summary) = e.pointer("/result/computers/0")
+                            && let Some(mut cand) = super::routing::Candidate::from_summary_json(summary, allowed)
+                        {
+                            cand.computer_id = t.computer_id.clone();
+                            cand.name = t.label.clone();
+                            candidates.push(cand);
+                        } else {
+                            unreachable_notes.push(format!("{}: unavailable", t.label));
+                        }
+                    }
+                    _ => unreachable_notes.push(format!("{}: unreachable", t.label)),
+                }
+            }
+            let mut dec = super::routing::evaluate(&candidates, lane, parsed_begin.require.as_ref(), prefer, &key);
+            for note in unreachable_notes {
+                let (name, reason) = note.split_once(": ").unwrap_or((&note, "unreachable"));
+                dec.excluded.push(crate::contract::ExcludedComputer {
+                    computer_id: name.to_string(),
+                    name: name.to_string(),
+                    reason: reason.to_string(),
+                });
+            }
+            let ordered: Vec<Target> = dec
+                .recommended
+                .iter()
+                .filter_map(|r| fleet.iter().find(|t| t.computer_id == r.computer_id).cloned())
+                .collect();
+            (ordered, Some(dec))
+        } else {
+            (Vec::new(), None)
+        };
         // A begin sent again with its request_id goes only to the computer its route remembers.
         let remembered=bound.is_some();
         let mut selected=bound;
@@ -594,6 +645,22 @@ impl Router {
             return Some(self.local_error(&IbaraError::new("BUSY",format!("No free computer right now: every ready one refused ({}). No task started. Continue independent work, then retry computer_begin without computer, with a fresh request_id.",turned_away.join(", ")),true),fleet.len()));
         }
         if let Some(reply)=last {return Some(reply);}
+        if let Some(dec) = decision {
+            let reasons = dec
+                .excluded
+                .iter()
+                .map(|e| format!("{}: {}", e.name, e.reason))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let code = dec.refusal_code;
+            let retry_safe = code == "BUSY";
+            let headline = if code == "CAPABILITY_UNAVAILABLE" {
+                format!("No computer matches the requested capabilities/lane ({reasons}). No task started.")
+            } else {
+                format!("No eligible computer available right now ({reasons}). Continue independent work; retry computer_begin with a fresh request_id. No task started.")
+            };
+            return Some(self.local_error(&IbaraError::new(code, headline, retry_safe).with("execution_not_started", true), fleet.len()));
+        }
         let states=answers.iter().map(|(t,a)|{
             let state=match a {Answer::Result{envelope:Some(e),..}=>e.pointer("/result/computers/0/state").and_then(Value::as_str).unwrap_or("unavailable"),_=>"unreachable"};
             format!("{}: {state}",t.label)
@@ -654,6 +721,69 @@ impl Router {
             answers.push((target, answer));
         }
         Some(answers)
+    }
+
+    /// Read-only placement advisor (`computer_status({recommend})`): ranks
+    /// computers by capability match + live headroom without acquiring any lease.
+    async fn fleet_recommend(
+        self: &Arc<Self>,
+        call: &str,
+        fleet: &[Target],
+        spec: crate::contract::RecommendSpec,
+    ) -> Option<Map<String, Value>> {
+        if fleet.is_empty() {
+            return Some(self.local_ok(StatusResult::Recommend { recommended: Vec::new(), excluded: Vec::new() }, 0));
+        }
+        let answers = self.ask_all(call, fleet, json!({})).await?;
+        let mut candidates = Vec::new();
+        let mut extra_excluded = Vec::new();
+        for (target, answer) in answers {
+            match answer {
+                Answer::Result { envelope: Some(e), .. } if e["status"] == "ok" => {
+                    let allowed = e.pointer("/result/access/capabilities/agents").and_then(Value::as_str) != Some("deny");
+                    if let Some(summary) = e.pointer("/result/computers/0")
+                        && let Some(mut cand) = super::routing::Candidate::from_summary_json(summary, allowed)
+                    {
+                        cand.computer_id = target.cmp_id();
+                        cand.name = target.label.clone();
+                        candidates.push(cand);
+                    } else {
+                        extra_excluded.push(crate::contract::ExcludedComputer {
+                            computer_id: target.cmp_id(),
+                            name: target.label.clone(),
+                            reason: "status unavailable".into(),
+                        });
+                    }
+                }
+                Answer::Unreachable(why) => {
+                    extra_excluded.push(crate::contract::ExcludedComputer {
+                        computer_id: target.cmp_id(),
+                        name: target.label.clone(),
+                        reason: format!("unreachable ({why})"),
+                    });
+                }
+                _ => {
+                    extra_excluded.push(crate::contract::ExcludedComputer {
+                        computer_id: target.cmp_id(),
+                        name: target.label.clone(),
+                        reason: "status error".into(),
+                    });
+                }
+            }
+        }
+        let lane = spec.lane.unwrap_or(crate::contract::Lane::Desktop);
+        let mut dec = super::routing::evaluate(
+            &candidates,
+            lane,
+            spec.require.as_ref(),
+            crate::contract::PreferMode::LeastLoaded,
+            "recommend",
+        );
+        dec.excluded.extend(extra_excluded);
+        Some(self.local_ok(
+            StatusResult::Recommend { recommended: dec.recommended, excluded: dec.excluded },
+            fleet.len(),
+        ))
     }
 
     /// `computer_status()`: every computer, each as it describes itself.

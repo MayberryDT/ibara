@@ -47,7 +47,7 @@ impl JournalReader {
         }
         let row = self.with(|db| {
             db.query_row(
-                "SELECT principal, state, visibility, owner_group, deliveries FROM tasks WHERE task_ref = ?",
+                "SELECT principal, state, visibility, owner_group, deliveries, lane FROM tasks WHERE task_ref = ?",
                 [task_ref],
                 |r| {
                     Ok((
@@ -56,12 +56,13 @@ impl JournalReader {
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, Option<String>>(3)?,
                         r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 },
             )
             .optional()
         })?;
-        let Some((owner, state, visibility, owner_group, deliveries)) = row else {
+        let Some((owner, state, visibility, owner_group, deliveries, lane)) = row else {
             return Err(unreadable());
         };
         let task = TaskRecord {
@@ -87,6 +88,7 @@ impl JournalReader {
             visibility: if visibility.as_deref() == Some("shared") { "shared" } else { "private" }.into(),
             owner_group,
             deliveries: json_array(deliveries),
+            lane: lane.filter(|v| v == "compute").unwrap_or_else(|| "desktop".into()),
         };
         let grants = match task.owner_group.as_deref().filter(|g| !g.is_empty()) {
             Some(group) if task.principal != principal => self.with(|db| {
@@ -128,6 +130,35 @@ impl JournalReader {
                     let subject=task.client_flags["agent"].as_str().unwrap_or(&principal);
                     if a.rule(subject,"agents",(me.clock)())==crate::access::Rule::Deny {return Err(denied("Agent access revoked or expired."));}
                 }
+            }
+            if task.lane == "compute" {
+                let (paused_compute, by_system, live) = me.with(|db| {
+                    let (compute_paused, paused, origin): (i64, i64, Option<String>) = db.query_row(
+                        "SELECT compute_paused, paused, pause_origin FROM control_state WHERE id = 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?;
+                    let by_sys = origin.as_deref() == Some(crate::store::PauseOrigin::System.as_str());
+                    let live = db
+                        .query_row(
+                            "SELECT generation, connection_id, principal, idle_expires_at_ms FROM compute_leases WHERE task_ref = ? AND state = 'active'",
+                            [&task_ref],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)),
+                        )
+                        .optional()?;
+                    Ok((compute_paused != 0 || (paused != 0 && by_sys), by_sys, live))
+                })?;
+                if paused_compute {
+                    return Err(if by_system {
+                        super::control::restart_ended()
+                    } else {
+                        IbaraError::new("HUMAN_CONTROL", "A person paused all agents on this computer.", false)
+                    });
+                }
+                return match live {
+                    Some((g, c, p, expires)) if g == generation && c == connection_id && p == principal && expires > (me.clock)() => Ok(()),
+                    _ => Err(IbaraError::new("LEASE_EXPIRED", "Compute lease generation changed.", false)),
+                };
             }
             let (human, by_system, live) = me.with(|db| {
                 let (human, origin): (i64, Option<String>) =

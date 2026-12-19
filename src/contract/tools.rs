@@ -465,13 +465,98 @@ tagged_union! {
 
 // ---- the eleven tool inputs ----
 
-/// `computer_status({ref?})`
+/// Execution lane for a task: `desktop` (1 exclusive owner with GUI/browser)
+/// or `compute` (concurrent load-gated headless `computer_exec`/`computer_files`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Lane {
+    #[default]
+    Desktop,
+    Compute,
+}
+
+impl Lane {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Lane::Desktop => "desktop",
+            Lane::Compute => "compute",
+        }
+    }
+}
+
+/// Fleet selection preference when `computer` is omitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PreferMode {
+    LeastLoaded,
+    Spread,
+}
+
+/// Optional capability requirements for fleet routing or recommendations.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequireSpec {
+    /// Required role tags (lowercase tokens like `gpu`, `video`, `3d`, `code`).
+    #[serde(default, deserialize_with = "at_most::<_, _, 16>", skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 16))]
+    pub tags: Vec<String>,
+    /// Require a detected GPU when true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<bool>,
+    /// Minimum total GPU VRAM in GiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_vram_gib: Option<u64>,
+    /// Minimum total system RAM in GiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_ram_gib: Option<u64>,
+}
+
+impl Validate for RequireSpec {
+    fn validate(&self) -> Result<(), FieldError> {
+        for (i, tag) in self.tags.iter().enumerate() {
+            let t = tag.trim();
+            if t.is_empty() || t.len() > 32 || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                return Err(FieldError::new(
+                    format!("tags[{i}]"),
+                    "give a role tag of 1-32 letters, digits, hyphens or underscores",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Read-only placement recommendation request for `computer_status({recommend})`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecommendSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<Lane>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require: Option<RequireSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload: Option<String>,
+}
+
+impl Validate for RecommendSpec {
+    fn validate(&self) -> Result<(), FieldError> {
+        if let Some(req) = &self.require {
+            req.validate().map_err(|e| FieldError::new(format!("require.{}", e.path), e.message))?;
+        }
+        Ok(())
+    }
+}
+
+/// `computer_status({ref?, recommend?})`
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StatusInput {
     /// Any reference, or `help:<tool>`; omit for the fleet.
     #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<Ref>,
+    /// Read-only placement advisor returning ranked computers and stock T3 `environmentId`s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommend: Option<RecommendSpec>,
 }
 
 // A success criterion stated at begin.
@@ -485,7 +570,7 @@ pub struct CheckSpec {
     pub check: Option<Check>,
 }
 
-/// `computer_begin({computer, goal, checks?, deliver?, logins?, request_id})`
+/// `computer_begin({computer?, goal, lane?, require?, prefer?, checks?, deliver?, logins?, request_id})`
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BeginInput {
@@ -493,6 +578,15 @@ pub struct BeginInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computer: Option<String>,
     pub goal: String,
+    /// `desktop` (default, exclusive GUI/browser) or `compute` (concurrent headless exec/files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<Lane>,
+    /// Optional capability filter when selecting a computer automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require: Option<RequireSpec>,
+    /// Selection preference when selecting automatically (`least_loaded` or `spread`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer: Option<PreferMode>,
     #[serde(default, deserialize_with = "at_most::<_, _, 20>", skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 20))]
     pub checks: Vec<CheckSpec>,
@@ -507,6 +601,12 @@ pub struct BeginInput {
 
 impl Validate for BeginInput {
     fn validate(&self) -> Result<(), FieldError> {
+        if self.lane == Some(Lane::Compute) && !self.logins.is_empty() {
+            return Err(FieldError::new("logins", "compute-lane tasks are headless and cannot request browser logins"));
+        }
+        if let Some(req) = &self.require {
+            req.validate().map_err(|e| FieldError::new(format!("require.{}", e.path), e.message))?;
+        }
         for (i, spec) in self.checks.iter().enumerate() {
             if self.checks[..i].iter().any(|c| c.id == spec.id) {
                 return Err(FieldError::new(format!("checks[{i}].id"), format!("duplicate check id '{}'", spec.id)));
@@ -964,7 +1064,17 @@ impl Validate for ProceduresInput {
     }
 }
 
-impl Validate for StatusInput {}
+impl Validate for StatusInput {
+    fn validate(&self) -> Result<(), FieldError> {
+        if self.reference.is_some() && self.recommend.is_some() {
+            return Err(FieldError::new("recommend", "give ref or recommend, not both"));
+        }
+        if let Some(rec) = &self.recommend {
+            rec.validate().map_err(|e| FieldError::new(format!("recommend.{}", e.path), e.message))?;
+        }
+        Ok(())
+    }
+}
 
 fn is_false(b: &bool) -> bool {
     !*b

@@ -278,6 +278,8 @@ impl Controller {
             "disk": {"used_gb": gb(disk_used), "total_gb": gb(disk_total)},
             "uptime_s": uptime.map(|u| u.floor() as u64),
             "paused": control.as_ref().map(|c| c.paused),
+            "system": self.system_telemetry(),
+            "hardware": self.hardware_profile(),
             "pause_origin": control.as_ref().and_then(|c| c.pause_origin).map(|o| o.as_str()),
             "repair": self.repair_status(),
             "wake": self.wake_info().await,

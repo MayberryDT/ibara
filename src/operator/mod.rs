@@ -21,6 +21,7 @@ pub mod control;
 pub mod directory;
 pub mod mcp_route;
 pub mod onboarding;
+pub mod routing;
 pub mod sessions;
 pub mod transport;
 pub mod work;

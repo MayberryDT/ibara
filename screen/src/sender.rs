@@ -459,7 +459,6 @@ async fn attach(
                 last_sent = Some(frame.sequence);
             }
         }
-        Ok::<(), anyhow::Error>(())
     }));
     let mut ping_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     loop {

@@ -3,7 +3,6 @@ use crate::codec::Encoder;
 use anyhow::{Context, Result, ensure};
 use libva::DrmPrimeSurfaceDescriptor;
 use std::{
-    os::fd::BorrowedFd,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},

@@ -632,6 +632,8 @@ fn aged_service(t: &TempDir) -> (StorageService, Arc<AtomicI64>) {
     let mut o = options(&t.0);
     let c2 = clock.clone();
     o.clock = Some(Arc::new(move || c2.load(std::sync::atomic::Ordering::SeqCst)));
+    // Keep non-low-disk retention tests deterministic on hosts whose /tmp tmpfs has < 15 GiB free.
+    o.statfs = Some(Arc::new(|_| Ok(100 * 1024 * 1024 * 1024)));
     (StorageService::open(o).unwrap(), clock)
 }
 

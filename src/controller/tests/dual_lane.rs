@@ -34,7 +34,7 @@ fn compute_lane_refuses_logins_and_desktop_or_browser_tools_server_side() {
             tags: vec!["code".into(), "gpu".into()],
             t3_environment_id: Some("env_quillan_1".into()),
             max_compute_jobs: 2,
-            max_cpu_pct: 95,
+            max_cpu_pct: 100,
             min_free_ram_gib: 0,
             max_watts: 0,
         });

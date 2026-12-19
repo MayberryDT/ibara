@@ -313,8 +313,8 @@ mod tests {
     #[test]
     fn missing_required_tag_returns_capability_unavailable_never_falls_back() {
         let fleet = vec![
-            cand("cmp_1", "Tater1", &["browser", "qa"], 90, 10, 12, None, None, 0, 2),
-            cand("cmp_2", "Tater2", &["code"], 85, 15, 24, None, None, 0, 4),
+            cand("cmp_1", "Spare1", &["browser", "qa"], 90, 10, 12, None, None, 0, 2),
+            cand("cmp_2", "Spare2", &["code"], 85, 15, 24, None, None, 0, 4),
         ];
         let req = RequireSpec { tags: vec!["gpu".into()], ..Default::default() };
         let res = evaluate(&fleet, Lane::Desktop, Some(&req), PreferMode::LeastLoaded, "req1");

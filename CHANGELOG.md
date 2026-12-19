@@ -1,3 +1,12 @@
+# 0.3.16
+
+- Live hardware and load telemetry across the fleet: each computer now reports live CPU, RAM, root disk, GPU utilization and VRAM, power draw, thermal load, and a composite headroom score in `computer_status`, `operator_status`, and the Omarchy console.
+- Role tags, capability and load-aware routing, and placement advisor: configure per-machine role tags (`general.tags`), external environment metadata (`general.t3_environment_id`), and headroom ceilings (`agents.max_compute_jobs`, `agents.max_cpu_pct`, `agents.min_free_ram_gib`, `agents.max_watts`); `computer_begin` routes automatically to the highest-headroom eligible computer with explicit `CAPABILITY_UNAVAILABLE` vs `BUSY` reasons, and `computer_status({ recommend })` ranks ready machines without acquiring a lease.
+- Dual-lane compute leases: run concurrent headless background jobs (`lane: "compute"`) alongside an interactive `desktop` task without interrupting desktop work or Take Control; compute tasks enforce server-side headless fencing, isolated per-task workspaces, independent job cancellation, and `ibara work run --lane compute --tag ...` support.
+- Added the `ibara settings` CLI (`ibara settings [--console] get|set|reset`) for inspecting and updating settings without editing TOML by hand.
+- Improved unfocused and closed `browser_act` recovery hints: refusals now check live windows and name the exact browser surface ID to focus, or suggest launching Chromium when no browser window is open.
+- Updated the bundled Omarchy console plugin (`io.zet.ibara`) to show live hardware telemetry, disk warnings, role tags, environment metadata, and Desktop/Compute lane occupancy.
+
 # 0.3.15
 
 - Fixed a duplicate `onLoginsChanged` signal handler in the bundled Omarchy console plugin (`Service.qml`) introduced in 0.3.14 that prevented the plugin service from loading and left the console unable to list computers.

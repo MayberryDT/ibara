@@ -52,7 +52,7 @@ use std::path::Path;
 /// `SCHEMA_VERSION` (journal.ts:7).
 pub const SCHEMA_VERSION: &str = "2";
 /// The latest additive version this build writes into `meta.core_schema_version`.
-pub const CORE_SCHEMA_VERSION: u32 = 6;
+pub const CORE_SCHEMA_VERSION: u32 = 7;
 
 pub(crate) fn unsupported() -> IbaraError {
     IbaraError::new(
@@ -164,6 +164,9 @@ pub(crate) fn migrate(conn: &Connection, storage_path: &Path, now_iso: &str) -> 
     if from < 6 {
         tx.execute_batch(V6_DDL)?;
     }
+    if from < 7 {
+        migrate_v7(&tx)?;
+    }
     if !columns(&tx, "attention_items")?.iter().any(|c| c == "details") {
         tx.execute_batch(
             "ALTER TABLE attention_items ADD COLUMN details TEXT;
@@ -202,6 +205,40 @@ fn columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
 
 /// Core schema 5: who paused the computer. The column check makes a repeated
 /// run harmless.
+/// Core schema 7: dual-lane leases (`compute_leases` table, `tasks.lane`, and
+/// `control_state.compute_paused`). Additive and idempotent; existing `leases`
+/// and `leases_one_active` stay untouched for the exclusive desktop lane.
+fn migrate_v7(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(V7_DDL)?;
+    if !columns(tx, "tasks")?.iter().any(|c| c == "lane") {
+        tx.execute_batch("ALTER TABLE tasks ADD COLUMN lane TEXT NOT NULL DEFAULT 'desktop'")?;
+    }
+    if !columns(tx, "control_state")?.iter().any(|c| c == "compute_paused") {
+        tx.execute_batch("ALTER TABLE control_state ADD COLUMN compute_paused INTEGER NOT NULL DEFAULT 0")?;
+    }
+    Ok(())
+}
+
+const V7_DDL: &str = "
+  CREATE TABLE IF NOT EXISTS compute_leases (
+    generation TEXT PRIMARY KEY,
+    task_ref TEXT NOT NULL,
+    principal TEXT NOT NULL,
+    connection_id TEXT NOT NULL,
+    epoch TEXT NOT NULL,
+    acquired_at TEXT NOT NULL,
+    last_heartbeat_at TEXT NOT NULL,
+    last_heartbeat_ms INTEGER NOT NULL,
+    idle_expires_at_ms INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    reason TEXT
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS compute_leases_one_active_per_task
+    ON compute_leases(task_ref) WHERE state = 'active';
+  CREATE INDEX IF NOT EXISTS compute_leases_state
+    ON compute_leases(state);
+";
+
 fn migrate_v5(tx: &Transaction<'_>) -> Result<()> {
     if !columns(tx, "control_state")?.iter().any(|c| c == "pause_origin") {
         tx.execute_batch(

@@ -186,16 +186,65 @@ impl Controller {
         })
     }
 
-    /// `requireLiveLease` (`core.ts:963-985`).
+    /// `requireLiveLease` (`core.ts:963-985`): validates desktop OR compute lease.
     pub(crate) fn require_live_lease(&self, principal: &str, connection_id: &str, task_ref: &str) -> Result<LeaseRecord> {
+        self.require_task_lease(principal, connection_id, task_ref, false)
+    }
+
+    /// Server-side headless fence: desktop & browser tools require a `desktop`-lane task.
+    pub(crate) fn require_desktop_lease(&self, principal: &str, connection_id: &str, task_ref: &str) -> Result<LeaseRecord> {
+        let task = self.require_readable_task(principal, task_ref)?;
+        if task.lane == "compute" {
+            return Err(
+                fail(
+                    "CAPABILITY_UNAVAILABLE",
+                    "Compute-lane tasks are headless and cannot observe or control the desktop or browser.",
+                    false,
+                )
+                .with("execution_not_started", true)
+                .with("lane", "compute"),
+            );
+        }
         self.require_task_lease(principal, connection_id, task_ref, false)
     }
 
     /// Attention waits read a person's answer without taking input authority.
     pub(crate) fn require_task_lease(&self, principal: &str, connection_id: &str, task_ref: &str, attention_wait: bool) -> Result<LeaseRecord> {
-        self.require_readable_task(principal, task_ref)?;
+        let task = self.require_readable_task(principal, task_ref)?;
         self.require_access(&self.task_subject(task_ref,principal),"agents")?;
         let control = self.journal.get_control()?;
+        if task.lane == "compute" {
+            let restarted = self
+                .journal
+                .list_compute_leases_for_task(task_ref)?
+                .first()
+                .and_then(|l| l.reason.clone())
+                .as_deref()
+                == Some(Release::Restart.reason());
+            let compute_paused = control.compute_paused || (control.paused && control.pause_origin == Some(PauseOrigin::System));
+            if compute_paused && !(attention_wait && control.pause_origin == Some(PauseOrigin::Person)) {
+                if restarted {
+                    return Err(restart_ended());
+                }
+                let Some(wait) = self.system_wait(&control) else {
+                    return Err(fail("HUMAN_CONTROL", "A person paused all agents on this computer.", true));
+                };
+                return Err(wait.refusal());
+            }
+            let Some(lease) = self.journal.get_active_compute_lease_for_task(task_ref)? else {
+                return Err(fail("LEASE_EXPIRED", "No active compute slot; this task's compute lease ended.", true));
+            };
+            if lease.principal != principal || lease.connection_id != connection_id {
+                return Err(self.redacted_busy());
+            }
+            if lease.epoch != self.epoch {
+                return Err(fail("LEASE_EXPIRED", "The compute lease belongs to a previous controller start.", true));
+            }
+            if lease.idle_expires_at_ms <= self.now_ms() && !self.storage.has_active_jobs(Some(task_ref)) {
+                return Err(fail("LEASE_EXPIRED", "The compute lease idle period expired.", true));
+            }
+            return Ok(lease);
+        }
         if control.human_control && !(attention_wait && control.pause_origin == Some(PauseOrigin::Person)) {
             let Some(wait) = self.system_wait(&control) else {
                 return Err(person_holds_control());
@@ -251,6 +300,25 @@ impl Controller {
     /// already ended or belongs to an earlier start. Work still running for
     /// the old connection stops at its next authority check.
     pub(crate) fn resume_lease(&self, principal: &str, connection_id: &str, agent: &str, task_ref: &str) -> Result<()> {
+        if let Some(mut lease) = self.journal.get_active_compute_lease_for_task(task_ref)? {
+            let now = self.now_ms();
+            let control = self.journal.get_control()?;
+            let compute_paused = control.compute_paused || (control.paused && control.pause_origin == Some(PauseOrigin::System));
+            if lease.connection_id != connection_id
+                && lease.epoch == self.epoch
+                && !(lease.idle_expires_at_ms <= now && !self.storage.has_active_jobs(Some(task_ref)))
+                && self.holds_lease(&lease, principal, connection_id, agent)
+                && !compute_paused
+            {
+                lease.connection_id = connection_id.to_string();
+                lease.last_heartbeat_at = self.now_iso();
+                lease.last_heartbeat_ms = now;
+                lease.idle_expires_at_ms = now + self.idle_expiry_ms;
+                self.journal.put_compute_lease(&lease)?;
+                self.timeline("work_reconnected", Some(task_ref), agent, "Compute work reconnected; existing jobs were not replayed", json!({"principal":principal}));
+            }
+            return Ok(());
+        }
         let Some(mut lease) = self.journal.get_active_lease()? else {
             return Ok(());
         };
@@ -278,9 +346,24 @@ impl Controller {
 
     /// `context.assertAuthority()` (`core.ts:995-1003`), re-run before and after effects.
     pub(crate) fn assert_authority(&self, lease: &LeaseRecord) -> Result<()> {
-        self.require_readable_task(&lease.principal, &lease.task_ref)?;
+        let task = self.require_readable_task(&lease.principal, &lease.task_ref)?;
         self.require_access(&self.task_subject(&lease.task_ref,&lease.principal),"agents")?;
         let control = self.journal.get_control()?;
+        if task.lane == "compute" {
+            let compute_paused = control.compute_paused || (control.paused && control.pause_origin == Some(PauseOrigin::System));
+            if compute_paused {
+                return Err(if control.paused_by_system() { restart_ended() } else { fail("HUMAN_CONTROL", "A person paused all agents on this computer.", true) });
+            }
+            return match self.journal.get_active_compute_lease_for_task(&lease.task_ref)? {
+                Some(live) if live.generation == lease.generation => {
+                    if live.connection_id != lease.connection_id || live.principal != lease.principal {
+                        return Err(fail("LEASE_EXPIRED", "Compute lease is no longer bound to this connection.", false));
+                    }
+                    Ok(())
+                }
+                _ => Err(fail("LEASE_EXPIRED", "Compute lease ended.", false)),
+            };
+        }
         if control.human_control {
             // Only a start or stop pauses for the system while an agent holds control.
             return Err(if control.paused_by_system() { restart_ended() } else { person_holds_control() });
@@ -356,7 +439,74 @@ impl Controller {
         {
             self.release_lease(Some(active), Release::DisconnectGrace, false).await?;
         }
+        // Reconcile active compute leases independently of desktop lane.
+        for mut cl in self.journal.list_active_compute_leases()? {
+            if self.journal.get_connection(&cl.connection_id)?.is_some_and(|c| c.disconnected_at_ms.is_none() && now - c.last_heartbeat_ms >= CONNECTION_LOST_MS) {
+                self.disconnect(&cl.principal, &cl.connection_id).await?;
+            }
+            if self.storage.has_active_jobs(Some(&cl.task_ref)) {
+                if cl.idle_expires_at_ms <= now + self.idle_expiry_ms / 2 {
+                    cl.idle_expires_at_ms = now + self.idle_expiry_ms;
+                    self.journal.put_compute_lease(&cl)?;
+                }
+            } else if cl.idle_expires_at_ms <= now {
+                self.release_compute_lease(cl, Release::IdleExpired).await?;
+            } else if let Some(conn) = self.journal.get_connection(&cl.connection_id)?
+                && conn.grace_expires_at_ms.is_some_and(|at| at <= now)
+            {
+                self.release_compute_lease(cl, Release::DisconnectGrace).await?;
+            }
+        }
         Ok(())
+    }
+
+    /// Release one compute-lane lease and cancel ONLY its own jobs. Never touches
+    /// the desktop, viewer, or sibling compute tasks.
+    pub(crate) async fn release_compute_lease(&self, lease: LeaseRecord, how: Release) -> Result<bool> {
+        if how.expires() {
+            self.journal.expire_compute_lease(&lease.generation, how.reason())?;
+        } else {
+            self.journal.revoke_compute_lease(&lease.generation, how.reason())?;
+        }
+        if let Some(mut task) = self.journal.get_task(&lease.task_ref)?
+            && (task.state == "active" || task.state == "created")
+        {
+            self.stop_charging(&mut task);
+            if how != Release::Finished {
+                task.state = "interrupted".into();
+            }
+            task.updated_at = self.now_iso();
+            self.journal.put_task(&task)?;
+            self.journal.expire_attention(None, Some(&task.task_ref), how.reason(), &task.updated_at)?;
+        }
+        let settled = matches!(self.storage.cancel_jobs(Some(&lease.task_ref)).await, Ok(true))
+            && !self.storage.has_active_jobs(Some(&lease.task_ref));
+        self.push_event(Some(&lease.task_ref), how.phrase());
+        self.timeline(
+            "compute_work_released",
+            Some(&lease.task_ref),
+            "ibara",
+            "Compute lane settlement finished",
+            json!({
+                "cause": how.reason(),
+                "settled": settled,
+                "active_jobs": self.storage.active_job_count(Some(&lease.task_ref)),
+                "generation": lease.generation
+            }),
+        );
+        Ok(settled)
+    }
+
+    /// Release every active compute-lane lease (Pause All / Emergency Stop / Restart).
+    pub(crate) async fn release_all_compute_leases(&self, how: Release) -> Result<bool> {
+        let active = self.journal.list_active_compute_leases()?;
+        let mut all_settled = true;
+        for cl in active {
+            if !self.release_compute_lease(cl, how).await? {
+                all_settled = false;
+            }
+        }
+        Ok(all_settled)
     }
 
     /// `releaseLease` (`core.ts:760-797`). All release paths join one
@@ -440,12 +590,15 @@ impl Controller {
     /// still be running.
     async fn gather_cancellation(&self, task_ref: Option<&str>) -> bool {
         let mut unsettled = false;
-        match self.storage.cancel_jobs(task_ref).await {
-            Ok(false) | Err(_) => unsettled = true,
-            Ok(true) => {}
-        }
-        if self.storage.has_active_jobs(task_ref) {
-            unsettled = true;
+        let has_compute = !self.journal.list_active_compute_leases().unwrap_or_default().is_empty();
+        if task_ref.is_some() || !has_compute {
+            match self.storage.cancel_jobs(task_ref).await {
+                Ok(false) | Err(_) => unsettled = true,
+                Ok(true) => {}
+            }
+            if self.storage.has_active_jobs(task_ref) {
+                unsettled = true;
+            }
         }
         if self.desktop.browser_cancel().await.is_err() {
             unsettled = true;
@@ -553,6 +706,16 @@ impl Controller {
             }
             self.journal.put_lease(&lease)?;
         }
+        let now = self.now_ms();
+        let now_iso = self.now_iso();
+        for mut cl in self.journal.list_active_compute_leases()? {
+            if cl.principal == principal && cl.connection_id == connection_id {
+                cl.last_heartbeat_at = now_iso.clone();
+                cl.last_heartbeat_ms = now;
+                cl.idle_expires_at_ms = now + self.idle_expiry_ms;
+                self.journal.put_compute_lease(&cl)?;
+            }
+        }
         Ok(())
     }
 
@@ -582,11 +745,15 @@ impl Controller {
 
     /// `revokeUnauthorizedLease` (`core.ts:1011-1016`).
     pub(crate) async fn revoke_unauthorized_lease(&self) -> Result<()> {
-        let Some(lease) = self.journal.get_active_lease()? else {
-            return Ok(());
-        };
-        if self.require_readable_task(&lease.principal, &lease.task_ref).is_err() {
+        if let Some(lease) = self.journal.get_active_lease()?
+            && self.require_readable_task(&lease.principal, &lease.task_ref).is_err()
+        {
             self.release_lease(Some(lease), Release::AuthorityRevoked, false).await?;
+        }
+        for cl in self.journal.list_active_compute_leases()? {
+            if self.require_readable_task(&cl.principal, &cl.task_ref).is_err() {
+                self.release_compute_lease(cl, Release::AuthorityRevoked).await?;
+            }
         }
         Ok(())
     }
@@ -606,7 +773,7 @@ impl Controller {
         if self.journal.get_active_lease()?.is_some() {
             return Ok("busy");
         }
-        if self.storage.has_active_jobs(None) {
+        if self.has_active_desktop_jobs() {
             return Ok("control_unsettled");
         }
         if (self.disposable_desktop)() && self.journal.desktop_reset()?["state"] != "verified" {
@@ -689,12 +856,29 @@ impl Controller {
         Ok(())
     }
 
-    /// `adminPause` (`core.ts:2363-2371`), for a person or for the system.
+    /// `adminPause` (`core.ts:2363-2371`): explicit Pause All / Emergency Stop / system restart.
+    /// Fences and settles BOTH desktop and compute lanes.
     pub(crate) async fn admin_pause(&self, origin: PauseOrigin) -> Result<Value> {
         let holder = self.viewer_state.borrow().owner.clone();
         if let Some(holder) = holder {
             self.revoke_viewer_operator(&holder).await?;
         }
+        let lease = self.journal.get_active_lease()?;
+        self.abort_effects();
+        self.pause_control(origin, false)?;
+        self.journal.set_control(ControlPatch { compute_paused: Some(true), ..Default::default() })?;
+        let how = if origin == PauseOrigin::System { Release::Restart } else { Release::OperatorPause };
+        let compute_settled = self.release_all_compute_leases(how).await?;
+        self.release_lease(lease, how, false).await?;
+        if !compute_settled {
+            self.journal.set_control(ControlPatch { unsettled: Some(true), ..Default::default() })?;
+        }
+        Ok(json!({ "ok": true, "availability": self.availability()?, "control": self.journal.get_control()? }))
+    }
+
+    /// Take Control pauses and settles ONLY the desktop lane, leaving active
+    /// compute-lane tasks running uninterrupted.
+    pub(crate) async fn admin_pause_desktop_only(&self, origin: PauseOrigin) -> Result<Value> {
         let lease = self.journal.get_active_lease()?;
         self.abort_effects();
         self.pause_control(origin, false)?;
@@ -728,6 +912,7 @@ impl Controller {
             human_control: Some(false),
             paused: Some(false),
             pause_origin: Some(None),
+            compute_paused: Some(false),
             ..Default::default()
         })?;
         if (self.disposable_desktop)() && self.journal.get_active_lease()?.is_none() {
@@ -755,6 +940,8 @@ impl Controller {
         if pause && held {
             self.viewer_state.borrow_mut().pause_before_take = Some(PauseOrigin::Person);
             self.pause_control(PauseOrigin::Person, false)?;
+            self.journal.set_control(ControlPatch { compute_paused: Some(true), ..Default::default() })?;
+            let _ = self.release_all_compute_leases(Release::OperatorPause).await?;
         } else if pause {
             // No holder, so this pause revokes no viewer and needs no viewer lock.
             self.admin_pause(PauseOrigin::Person).await?;
@@ -772,6 +959,26 @@ impl Controller {
             "availability": self.availability()?,
             "owner": self.viewer_owner_name()?,
             "ownership_revision": self.viewer_revision_name()?,
+        }))
+    }
+
+    /// Operator-route `cancel_compute_task`: cancel one running compute-lane task
+    /// without disturbing sibling compute tasks or the desktop.
+    pub(crate) async fn operator_cancel_compute_task(
+        &self,
+        task_ref: &str,
+        authorize: &dyn Fn() -> Result<super::OperatorGrant>,
+    ) -> Result<Value> {
+        authorize()?;
+        let Some(lease) = self.journal.get_active_compute_lease_for_task(task_ref)? else {
+            return Err(invalid("No active compute task matches that task_ref."));
+        };
+        let settled = self.release_compute_lease(lease, Release::OperatorRevoke).await?;
+        Ok(json!({
+            "ok": true,
+            "task_ref": task_ref,
+            "settled": settled,
+            "lanes": self.lanes_summary(),
         }))
     }
 
@@ -998,7 +1205,7 @@ impl Controller {
                         let control = self.journal.get_control()?;
                         self.viewer_state.borrow_mut().pause_before_take =
                             (control.human_control || control.paused).then(|| control.pause_origin.unwrap_or(PauseOrigin::System));
-                        self.admin_pause(PauseOrigin::Person).await?;
+                        self.admin_pause_desktop_only(PauseOrigin::Person).await?;
                     }
                     Ok::<(), IbaraError>(())
                 };

@@ -36,6 +36,8 @@ mod interaction5;
 mod friction;
 mod agent_feedback;
 mod narrow_tiled_browser;
+mod fleet_telemetry;
+mod dual_lane;
 
 /// The viewer certificate `vesper` registered.
 const CERT: &str = "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00";

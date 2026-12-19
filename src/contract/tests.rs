@@ -329,3 +329,45 @@ fn render_shows_frame_choices_steps_and_error_moves_without_json_dump() {
     let text = render_text(&Envelope::error("Tulip1", vec![], &err));
     assert!(text.contains("\nerror STALE_TARGET: e12 is gone\nnext: The thing you pointed at changed."), "{text}");
 }
+
+
+#[test]
+fn begin_and_status_validate_lane_require_and_recommend() {
+    // Compute lane refuses browser logins.
+    let m = message_of::<BeginInput>(
+        "computer_begin",
+        json!({ "goal": "compile", "lane": "compute", "logins": ["github.com"], "request_id": "r1" }),
+    );
+    assert!(m.contains("logins"), "{m}");
+
+    // Bad lane variant is rejected with allowed variants.
+    let m = message_of::<BeginInput>(
+        "computer_begin",
+        json!({ "goal": "compile", "lane": "background", "request_id": "r2" }),
+    );
+    assert!(m.contains("lane"), "{m}");
+
+    // Bad tag inside require.tags is named.
+    let m = message_of::<BeginInput>(
+        "computer_begin",
+        json!({ "goal": "compile", "require": { "tags": ["gpu", "bad tag!"] }, "request_id": "r3" }),
+    );
+    assert!(m.contains("require.tags[1]"), "{m}");
+
+    // computer_status rejects ref + recommend together.
+    let m = message_of::<StatusInput>(
+        "computer_status",
+        json!({ "ref": "task_1", "recommend": { "lane": "compute" } }),
+    );
+    assert!(m.contains("recommend"), "{m}");
+
+    // Valid dual-lane + require + recommend inputs parse cleanly.
+    assert!(parse_input::<BeginInput>(
+        "computer_begin",
+        &json!({ "goal": "compile", "lane": "compute", "require": { "tags": ["gpu", "code"], "gpu": true, "min_vram_gib": 16 }, "prefer": "least_loaded", "request_id": "r4" })
+    ).is_ok());
+    assert!(parse_input::<StatusInput>(
+        "computer_status",
+        &json!({ "recommend": { "lane": "compute", "require": { "tags": ["gpu"] }, "workload": "rust-build" } })
+    ).is_ok());
+}

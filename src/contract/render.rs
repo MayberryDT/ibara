@@ -32,7 +32,7 @@ pub fn render_text(envelope: &Envelope) -> String {
 }
 
 /// Keys rendered by their own sections, in this order, after the plain fields.
-const SECTIONS: &[&str] = &["help", "computers", "checks", "logins", "sign_in", "steps", "entries", "artifacts", "cleanup", "frame"];
+const SECTIONS: &[&str] = &["help", "computers", "recommended", "excluded", "checks", "logins", "sign_in", "steps", "entries", "artifacts", "cleanup", "frame"];
 
 fn render_object(map: &Map<String, Value>, out: &mut String) {
     let mut plain = Vec::new();
@@ -80,6 +80,15 @@ fn render_object(map: &Map<String, Value>, out: &mut String) {
 
 fn row(section: &str, item: &Value) -> String {
     match section {
+        "recommended" => {
+            let mut line = format!("{} {} headroom {}%", s(item, "name"), s(item, "computer_id"), short(&item["headroom"]));
+            if let Some(env) = item.get("t3_environment_id").and_then(Value::as_str) {
+                let _ = write!(line, " · t3 {env}");
+            }
+            let _ = write!(line, " · {}", s(item, "reason"));
+            line
+        }
+        "excluded" => format!("excluded {} ({}): {}", s(item, "name"), s(item, "computer_id"), s(item, "reason")),
         "computers" => {
             let mut line = format!("{} {} {}", s(item, "name"), s(item, "id"), s(item, "state"));
             for (key, label) in [("user", "user"), ("holder", "held by")] {
@@ -88,6 +97,20 @@ fn row(section: &str, item: &Value) -> String {
                 }
             }
             let _ = write!(line, " · {}", s(item, "capabilities"));
+            if let Some(sys) = item.get("system").and_then(Value::as_object) {
+                let cpu = sys.get("cpu_pct").and_then(Value::as_u64);
+                let ram_u = sys.get("ram_used_mib").and_then(Value::as_u64);
+                let ram_t = sys.get("ram_total_mib").and_then(Value::as_u64);
+                if let (Some(cpu), Some(ru), Some(rt)) = (cpu, ram_u, ram_t) {
+                    let _ = write!(line, " · cpu {cpu}% ram {}/{}G", (ru as f64 / 1024.0).round() as u64, (rt as f64 / 1024.0).round() as u64);
+                }
+                if let Some(gpu_u) = sys.get("gpu").and_then(|g| g.get("util_pct")).and_then(Value::as_u64) {
+                    let _ = write!(line, " gpu {gpu_u}%");
+                }
+                if let Some(w) = sys.get("watts").and_then(Value::as_u64) {
+                    let _ = write!(line, " {w}W");
+                }
+            }
             line
         }
         "checks" => {

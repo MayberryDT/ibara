@@ -112,7 +112,7 @@ impl Controller {
         let op = action.get("op").and_then(Value::as_str).unwrap_or("").to_string();
         let known = matches!(
             op.as_str(),
-            "session" | "status" | "task_status" | "observe" | "observe_video" | "take_control" | "handback" | "pause" | "resume" | "access" | "access_set"
+            "session" | "status" | "task_status" | "observe" | "observe_video" | "take_control" | "handback" | "pause" | "resume" | "cancel_compute_task" | "access" | "access_set"
                 | "access_remove" | "access_unpair" | "attention" | "answer_attention" | "viewer_register" | "viewer_ticket"
                 | "warm" | "join" | "screen_failed"
                 | "clipboard_get" | "clipboard_set" | "login_configure" | "login_pending" | "login_deliver" | "login_report" | "login_answer"
@@ -165,7 +165,7 @@ impl Controller {
             "access_set"|"access_remove"|"access_unpair"|"answer_attention"=>Some("administer"),
             "join" | "viewer_ticket" if self.own_screen() || self.native_screen_only => Some("watch"),
             "join" => Some("control"),
-            "observe"|"observe_video"|"task_status"=>Some("watch"), "take_control"|"pause"|"resume"=>Some("control"),
+            "observe"|"observe_video"|"task_status"=>Some("watch"), "take_control"|"pause"|"resume"|"cancel_compute_task"=>Some("control"),
             op if FILE_OPS.contains(&op)=>Some("files"),
             op if super::EVERYDAY_OPS.contains(&op)=>Some(super::everyday::capability(op)),
             _=>None,
@@ -341,6 +341,12 @@ impl Controller {
                 out.extend(result.as_object().cloned().unwrap_or_default());
                 Ok(Value::Object(out))
             }
+            "cancel_compute_task" => {
+                let task_ref = action.get("task_ref").and_then(Value::as_str).unwrap_or("");
+                let mut v = self.operator_cancel_compute_task(task_ref, &authorize).await?;
+                v.as_object_mut().unwrap().extend(identity(&grant.generation));
+                Ok(v)
+            }
             "pause" | "resume" => {
                 let mut v = self.operator_pause(op == "pause", &authorize).await?;
                 v.as_object_mut().expect("object").extend(identity(&grant.generation));
@@ -492,6 +498,12 @@ impl Controller {
         out.insert("video".into(), json!(self.desktop.video_capability()));
         out.insert("repair".into(), self.repair_status());
         out.insert("metadata_capacity".into(), self.journal.metadata_capacity()?);
+        let fleet_cfg = self.fleet_config();
+        out.insert("system".into(), json!(self.system_telemetry()));
+        out.insert("hardware".into(), json!(self.hardware_profile()));
+        out.insert("tags".into(), json!(fleet_cfg.tags));
+        out.insert("t3_environment_id".into(), json!(fleet_cfg.t3_environment_id));
+        out.insert("lanes".into(), self.lanes_summary());
         out.insert("recording".into(),self.facts.borrow().health());
         // A locked screen: a person unlocks it through Take Control; agents wait.
         out.insert("locked".into(), json!(self.desktop.locked().await));

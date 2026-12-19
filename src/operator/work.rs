@@ -36,7 +36,7 @@ impl Receipt {
 }
 
 const USAGE: &str = "Usage: ibara work [--computer NAME] [--directory-db FILE] [--agent NAME] COMMAND\n\
-  run --goal TEXT [--request-id ID] [--cwd PATH] [--timeout-ms N] -- PROGRAM ARG...\n\
+  run --goal TEXT [--lane desktop|compute] [--tag TAG]... [--request-id ID] [--cwd PATH] [--timeout-ms N] -- PROGRAM ARG...\n\
   exec --task TASK [--request-id ID] [--cwd PATH] [--timeout-ms N] -- PROGRAM ARG...\n\
   status [REF]\n\
   cancel TASK | finish TASK\n\n\
@@ -64,7 +64,17 @@ fn parse(args:Vec<String>) -> Result<Input> {
         while let Some(key)=args.get(i) {
             if key=="--" {command=args[i+1..].to_vec();break;}
             let val=args.get(i+1).ok_or_else(||fail(USAGE))?;
-            let name=match key.as_str() {"--goal"=>"goal","--task"=>"task_ref","--request-id"=>"request_id","--cwd"=>"cwd","--timeout-ms"=>"timeout_ms",_=>return Err(fail(USAGE))};
+            if key == "--tag" {
+                if verb != "run" { return Err(fail(USAGE)); }
+                if !fields["tags"].is_array() { fields["tags"] = json!([]); }
+                fields["tags"].as_array_mut().unwrap().push(json!(val));
+                i += 2;
+                continue;
+            }
+            let name=match key.as_str() {"--goal"=>"goal","--lane"=>"lane","--task"=>"task_ref","--request-id"=>"request_id","--cwd"=>"cwd","--timeout-ms"=>"timeout_ms",_=>return Err(fail(USAGE))};
+            if name == "lane" && (verb != "run" || !matches!(val.as_str(), "desktop" | "compute")) {
+                return Err(fail("lane must be desktop or compute"));
+            }
             if !fields[name].is_null() {return Err(fail("Duplicate work option."));}
             fields[name]=if name=="timeout_ms" {json!(val.parse::<u64>().ok().filter(|n|*n>0).ok_or_else(||fail("timeout-ms must be positive"))?)} else {json!(val)};
             i+=2;
@@ -139,7 +149,14 @@ async fn execute(input:Input)->Result<Value> {
                     status["next"]=json!("Inspect this work before further effects. Continue with exec --task and the original request ID if its command reply was lost; do not start a replacement task.");
                     link.close().await;return Ok(status);
                 }
-                let began=link.call("computer_begin",json!({"goal":args["goal"],"request_id":format!("{}-begin",args["request_id"].as_str().unwrap())})).await?;
+                let mut begin_args = json!({"goal":args["goal"],"request_id":format!("{}-begin",args["request_id"].as_str().unwrap())});
+                if let Some(lane) = args.get("lane").and_then(Value::as_str) {
+                    begin_args["lane"] = json!(lane);
+                }
+                if let Some(tags) = args.get("tags").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+                    begin_args["require"] = json!({ "tags": tags });
+                }
+                let began=link.call("computer_begin",begin_args).await?;
                 if began["status"]!="ok" {record.data["refusal"]=began.clone();record.save()?;link.close().await;return Ok(began);}
                 args["task_ref"]=began["result"]["task_ref"].clone();
                 let work=json!({"task_ref":began["result"]["task_ref"],"computer":began["result"]["computer"],"workspace":began["result"]["workspace"]});
@@ -147,7 +164,8 @@ async fn execute(input:Input)->Result<Value> {
                 eprintln!("{}",json!({"request_id":record.data["request_id"],"work":work,"receipt":record.path}));
                 acquired=Some(work);
             }
-            args.as_object_mut().unwrap().remove("goal");args["command"]=json!(input.command);args["background"]=json!(true);
+            if let Some(obj) = args.as_object_mut() { obj.remove("goal"); obj.remove("lane"); obj.remove("tags"); }
+            args["command"]=json!(input.command);args["background"]=json!(true);
             let task=args["task_ref"].clone();
             let mut reply=link.call("computer_exec",args).await?;
             reply["work"]=acquired.unwrap_or_else(||json!({"task_ref":task}));

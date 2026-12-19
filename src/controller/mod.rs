@@ -37,6 +37,7 @@ mod replay;
 mod situation;
 pub mod stream;
 mod screen;
+pub(crate) mod telemetry;
 mod turns;
 mod watchdog;
 mod windows;
@@ -50,6 +51,7 @@ pub(crate) use everyday::{power_request, power_socket_exists};
 pub use live::LiveConfig;
 pub use operator::SLOW_FILE_OPS;
 pub use ports::*;
+pub use crate::settings::FleetConfig;
 
 use crate::error::{IbaraError, Result};
 use crate::ids::{iso_from_millis, now_millis};
@@ -357,6 +359,8 @@ pub struct Controller {
     /// The live title of the window a `window_close` or `window_move` names,
     /// read just before its access gate (see `windows::note_window_title`).
     window_title: RefCell<Option<(String, String)>>,
+    telemetry: RefCell<telemetry::TelemetrySampler>,
+    fleet_config: RefCell<Rc<dyn Fn() -> FleetConfig>>,
     /// When the sharing computer last asked for login requests
     /// (`login_pending`); kept in memory only, so a restart reads as absent
     /// until it asks again (every 2 s).
@@ -460,6 +464,8 @@ impl Controller {
             login_seen: Cell::new(0),
             previews: RefCell::new(HashMap::new()),
             window_title: RefCell::new(None),
+            telemetry: RefCell::new(telemetry::TelemetrySampler::new()),
+            fleet_config: RefCell::new(Rc::new(|| crate::settings::current().fleet_config())),
         })
     }
 
@@ -469,6 +475,118 @@ impl Controller {
     /// sweeps (lease expiry, disconnect grace, viewer grant expiry) and the
     /// watchdog, which retries the viewer, repairs stuck states and resumes
     /// once the computer is healthy unless a person paused it.
+    pub(crate) fn system_telemetry(&self) -> telemetry::SystemTelemetry {
+        self.telemetry.borrow_mut().sample(self.now_ms())
+    }
+
+    pub(crate) fn hardware_profile(&self) -> telemetry::HardwareProfile {
+        self.telemetry.borrow_mut().hardware(self.now_ms())
+    }
+
+    pub(crate) fn fleet_config(&self) -> FleetConfig {
+        (self.fleet_config.borrow())()
+    }
+
+    #[cfg(test)]
+    pub fn set_fleet_config_for_test(&self, cfg: FleetConfig) {
+        *self.fleet_config.borrow_mut() = Rc::new(move || cfg.clone());
+    }
+
+    #[cfg(test)]
+    pub fn set_telemetry_for_test(&self, sample: Option<telemetry::SystemTelemetry>) {
+        self.telemetry.borrow_mut().set_override(sample);
+    }
+
+    /// True if any active storage job belongs to a non-compute (desktop) task.
+    /// Running compute-lane jobs must not block or unsettle desktop acquisition.
+    pub(crate) fn has_active_desktop_jobs(&self) -> bool {
+        let total = self.storage.active_job_count(None);
+        if total == 0 {
+            return false;
+        }
+        let compute_jobs: usize = self
+            .journal
+            .list_active_compute_leases()
+            .unwrap_or_default()
+            .iter()
+            .map(|l| self.storage.active_job_count(Some(&l.task_ref)))
+            .sum();
+        total > compute_jobs
+    }
+
+    /// Structured desktop + compute lane occupancy and admission caps for status payloads.
+    pub(crate) fn lanes_summary(&self) -> Value {
+        let cfg = self.fleet_config();
+        let control = self.journal.get_control().ok();
+        let desktop_lease = self.journal.get_active_lease().ok().flatten();
+        let viewer_owner = self.viewer_state.borrow().owner.clone();
+        let desktop_state = if viewer_owner.is_some() {
+            "person"
+        } else if control.as_ref().is_some_and(|c| c.human_control || c.paused) {
+            "paused"
+        } else if desktop_lease.is_some() {
+            "agent"
+        } else {
+            "free"
+        };
+        let desktop_holder = viewer_owner.or_else(|| {
+            desktop_lease
+                .as_ref()
+                .map(|l| self.task_subject(&l.task_ref, &l.principal))
+        });
+
+        let compute_leases = self.journal.list_active_compute_leases().unwrap_or_default();
+        let compute_paused = control
+            .as_ref()
+            .is_some_and(|c| c.compute_paused || (c.paused && c.pause_origin == Some(crate::store::PauseOrigin::System)));
+        let tasks: Vec<Value> = compute_leases
+            .iter()
+            .map(|l| {
+                let title = self
+                    .journal
+                    .get_task(&l.task_ref)
+                    .ok()
+                    .flatten()
+                    .map(|t| squash(&t.goal, 120))
+                    .unwrap_or_default();
+                serde_json::json!({
+                    "task_ref": l.task_ref,
+                    "title": title,
+                    "principal": l.principal,
+                    "agent": self.task_subject(&l.task_ref, &l.principal),
+                    "started_at": l.acquired_at,
+                    "active_jobs": self.storage.active_job_count(Some(&l.task_ref)),
+                })
+            })
+            .collect();
+        let active = compute_leases.len() as u32;
+        let available = if cfg.max_compute_jobs == 0 || compute_paused {
+            0
+        } else {
+            cfg.max_compute_jobs.saturating_sub(active)
+        };
+        serde_json::json!({
+            "desktop": {
+                "state": desktop_state,
+                "task_ref": desktop_lease.as_ref().map(|l| l.task_ref.clone()),
+                "holder": desktop_holder,
+            },
+            "compute": {
+                "enabled": cfg.max_compute_jobs > 0,
+                "paused": compute_paused,
+                "active": active,
+                "max": cfg.max_compute_jobs,
+                "available": available,
+                "tasks": tasks,
+            },
+            "caps": {
+                "max_cpu_pct": cfg.max_cpu_pct,
+                "min_free_ram_gib": cfg.min_free_ram_gib,
+                "max_watts": cfg.max_watts,
+            }
+        })
+    }
+
     pub async fn start(self: &Rc<Self>) -> Result<()> {
         *self.me.borrow_mut() = Rc::downgrade(self);
         self.desktop.start_watch();

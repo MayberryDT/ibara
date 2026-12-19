@@ -701,6 +701,26 @@ pub fn command(scope: Scope, args: &[&str], defaults: &Defaults) -> Result<Value
     }
 }
 
+/// `ibara settings [--console] get | set KEY VALUE | reset KEY | reset --section ID`
+pub fn main(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
+    let strings: Vec<String> = args.into_iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let (scope, rest): (Scope, &[String]) = match strings.first().map(String::as_str) {
+        Some("--console") => (Scope::Console, &strings[1..]),
+        _ => (Scope::Computer, &strings[..]),
+    };
+    let refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+    match command(scope, &refs, &Defaults::default()) {
+        Ok(value) => {
+            println!("{}", serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()));
+            std::process::ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", err.message);
+            std::process::ExitCode::from(if err.code == "INVALID_ARGUMENT" { 64 } else { 1 })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

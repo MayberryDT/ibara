@@ -10,6 +10,7 @@ fn main() -> ExitCode {
     match sub.as_str() {
         // Operator side (src/operator/).
         "client" | "operator" | "control" | "mcp" | "prompt" | "work" => ibara::operator::run_cli(&sub, args),
+        "settings" => ibara::settings::main(args),
         // Target side (src/entry/).
         "agent-entry" => code(ibara::entry::agent_entry(args)),
         "access-system" => code(ibara::access_system::main(args)),
@@ -57,6 +58,7 @@ Commands:
   mcp               The agent connection an agent's settings start
   client            Send and get files, and name computers
   work              Run and inspect managed jobs on an Ibara computer
+  settings          Read or change this computer's settings (get|set|reset)
   join              Answer a request to add this computer
   unattended-boot   Let this computer start ibara before anyone signs in
   --version         Print ibara's version

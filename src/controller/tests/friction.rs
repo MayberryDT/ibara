@@ -273,3 +273,39 @@ fn a_covered_page_target_names_what_covers_it() {
         assert_eq!(rig.desktop.acts(), 0);
     });
 }
+
+
+#[test]
+fn unfocused_or_absent_browser_act_names_exact_recovery_in_next() {
+    run(async {
+        let rig = rig(false);
+        let c = &rig.controller;
+        // Case 1: browser window exists but another app is focused -> next names the browser surface.
+        *rig.desktop.windows.borrow_mut() = vec![
+            win("0x1", 100, "chromium", "Docs - Chromium", false, true),
+            win("0x2", 200, "foot", "Terminal", true, true),
+        ];
+        let task = begin(c).await;
+        let refused = call(
+            c,
+            "browser_act",
+            json!({ "task_ref": task, "request_id": "nav-unfoc", "action": { "kind": "navigate", "url": "https://example.com" } }),
+        )
+        .await;
+        assert_eq!(code(&refused), "STALE_TARGET", "{refused}");
+        let next = refused["error"]["next"].as_str().unwrap_or("");
+        assert!(next.contains("focus") && next.contains("w2"), "unfocused browser must name exact surface id in next: {refused}");
+
+        // Case 2: no browser window open -> next tells the agent to launch one.
+        *rig.desktop.windows.borrow_mut() = vec![win("0x2", 200, "foot", "Terminal", true, true)];
+        let refused2 = call(
+            c,
+            "browser_act",
+            json!({ "task_ref": task, "request_id": "nav-none", "action": { "kind": "navigate", "url": "https://example.com" } }),
+        )
+        .await;
+        assert_eq!(code(&refused2), "STALE_TARGET", "{refused2}");
+        let next2 = refused2["error"]["next"].as_str().unwrap_or("");
+        assert!(next2.contains("launch") && next2.contains("chromium"), "absent browser must suggest launch in next: {refused2}");
+    });
+}

@@ -2419,8 +2419,20 @@ impl Controller {
             return Ok(Resolved { plan: Planned::Observe, describe: "wait for the page".into(), said: "wait for the page".into(), class: "observe", route: "browser_wait" });
         }
         let window = windows.iter().find(|w| w.focused && is_browser(&w.class)).map(Win::key).ok_or_else(|| {
+            let browser_surface = windows.iter().find(|w| is_browser(&w.class)).map(|bw| {
+                frame
+                    .and_then(|f| f.windows.iter().find(|(_, w)| w.address == bw.address).map(|(name, _)| name.as_str()))
+                    .unwrap_or(bw.class.as_str())
+            });
+            let next = match browser_surface {
+                Some(surf) => format!(
+                    "Focus \"{surf}\" with computer_act({{action: {{kind: \"focus\", surface: \"{surf}\"}}}}), then observe surface \"tab\"."
+                ),
+                None => "No browser window is open; launch one with computer_act({action: {kind: \"launch\", app: \"chromium\"}}).".into(),
+            };
             fail("STALE_TARGET", "The browser window is not focused; focus it with computer_act, then observe surface \"tab\".", true)
                 .with("execution_not_started", true)
+                .with("next", next)
         })?;
         // A page element of the latest observation that offers `wanted`: its
         // arguments, the words for the agent and the words for a person.
